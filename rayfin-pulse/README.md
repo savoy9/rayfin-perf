@@ -109,19 +109,25 @@ For each declared interaction the runner arms `beginInteraction(step.id,
 step.requiredVisuals)` bound to the input Pulse itself dispatches, never while
 Playwright waits for actionability: `click` arms on the first trusted
 `pointerdown` from Playwright's click on the resolved element; `type` waits until
-the control is visible/editable and arms on the first trusted keyboard `input`.
-It selects the existing text, then uses Playwright's bounded keyboard typing
-path (or Backspace for an empty replacement), **never `fill`**. The beta supports
+the control is visible/editable and arms only on a trusted `input` carrying the
+entire requested value. It selects the existing text, then sends one
+`page.keyboard.insertText(value)` command (Backspace for an empty replacement),
+**never `fill` or per-key typing**. On the qualified Chromium/Edge engine this
+emits one trusted full-string input, so prefix queries cannot satisfy the
+generation intended for the final request. The beta supports
 only text-capable input types (`text`, `email`,
 `number`, `password`, `search`, `tel`, `url`), textarea and contenteditable on
 this trusted typing path. Other controls (including date/time/color/range) fail
 with `action-unsupported-control` before typing; the type is rechecked after
 actionability and focus/selection. There is no synthetic native-control setter
-fallback, even if the live type changes. This is native per-key input, not a
-single atomic value replacement; apps can observe intermediate values. Controls
+fallback, even if the live type changes. The value is checked ephemerally in the
+input listener before arming and again after dispatch: sanitization, maxlength
+truncation or rejected text fails `action-value-rejected`, without exporting the
+requested/observed value. `insertText` does not emit per-key keydown/keyup;
+apps requiring those events may time out rather than report readiness. Controls
 must remain attached, focused and type-stable during dispatch. Arbitrary DOM,
 focus or type changes after the final check are not deterministic and may cause
-ordinary native keyboard effects; they are not covered by the pre-dispatch
+ordinary native input effects; they are not covered by the pre-dispatch
 rejection guarantee. `select` is **runner-owned**: once the single-select control is visible
 and enabled and the requested option exists and is enabled, one in-page call arms
 the SDK, selects the option and dispatches `input` then `change` (bubbling,
@@ -179,12 +185,17 @@ the URL, and comparisons of unidentified targets withhold deltas. `spanBudget`
 interaction spans; lower-priority spans are dropped and counted in
 `truncatedSpans`. Missing, ambiguous or failed actions are `failed` with
 `action-target-missing`, `action-target-ambiguous`, `action-failed`, `action-no-op`,
-or `action-not-observed` (dispatch produced no new generation) and are distinct from
+`action-value-rejected`, or `action-not-observed` (dispatch produced no new
+generation) and are distinct from
 slow readiness (`step-deadline`). Step deadlines bound the whole attempt
 including locator resolution, option arrival/enablement, preparation and
 dispatch. A disabled optgroup also disables its options. The select dispatch
 rechecks connection, visibility, enabled state and the deadline in-page before
 arming or changing the value. Expired input listeners cannot arm a later event.
+No insertion is sent after preparation exhausts the step deadline; dispatch and
+its acceptance checks share that deadline. A native input command already sent
+to the browser cannot be retracted if browser processing stalls; timeout fails
+the attempt, and the capture closes its page rather than accepting late work.
 Up to 20 steps / 100 visuals /
 30 samples; a sample's page and context are always closed. Cold means a fresh
 nonpersistent context per sample. Primed means a discarded successful load in

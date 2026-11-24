@@ -34,7 +34,8 @@ const page = path => `<!doctype html><html><head><style>
   const path=location.pathname;
   // Records every input/change so tests can verify which dispatch a step was attributed to.
   const log=window.__fixtureLog=[];
-  for(const type of ['input','change'])addEventListener(type,e=>log.push({type,id:e.target.id,trusted:e.isTrusted,value:e.target.value,at:performance.now()}),true);
+  for(const type of ['input','change'])addEventListener(type,e=>log.push({type,id:e.target.id,trusted:e.isTrusted,
+    value:'value'in e.target?e.target.value:e.target.textContent,at:performance.now()}),true);
   if(path==='/replace'&&!sessionStorage.getItem('replaced')){
     sessionStorage.setItem('replaced','1');setTimeout(()=>location.reload(),60);
   }
@@ -92,6 +93,7 @@ const page = path => `<!doctype html><html><head><style>
     };
   }
   if(path==='/opacity-select')document.getElementById('choice').style.opacity='0';
+  if(path==='/search-sanitized')document.getElementById('entry').maxLength=3;
   if(path==='/changing-type'){
     const entry=document.getElementById('entry');entry.disabled=true;
     setTimeout(()=>{
@@ -141,6 +143,24 @@ const page = path => `<!doctype html><html><head><style>
   document.getElementById('tab').onclick=()=>render(pulse.scope,40,['detail']);
   document.getElementById('entry').oninput=interact;
   document.getElementById('choice').onchange=interact;
+  if(path==='/search-held'||path==='/search-final'){
+    const requests=window.__searchRequests=[];
+    document.getElementById('entry').oninput=event=>{
+      if(!event.isTrusted)return;
+      const full=event.target.value==='complete-search',token=pulse.scope;
+      const request={full,startMs:performance.now(),committedMs:null};requests.push(request);
+      pulse.visualLayoutReady(token);
+      for(const id of ['summary','trend'])pulse.visualQueryStart(id,token);
+      if(full&&path==='/search-held')return;
+      setTimeout(()=>{
+        request.committedMs=performance.now();
+        for(const id of ['summary','trend']){
+          pulse.visualDataCommitted(id,token);
+          pulse.visualReady(id,token,document.getElementById(id));
+        }
+      },full?250:0);
+    };
+  }
   </script></body></html>`;
 
 export async function startFixture() {

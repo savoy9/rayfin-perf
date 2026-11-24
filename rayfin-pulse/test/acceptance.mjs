@@ -107,6 +107,22 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
     check(tabs.status === 'complete' && tabs.steps[0].durationMs > 0, 'registered pool measures a visual absent at load');
     check((await runOne({ url: fixture.url + '/delayed' })).status === 'complete', 'early layout and delayed callbacks');
     check((await runOne({ url: fixture.url + '/hidden-frame' })).status === 'complete', 'hidden/zero-size frames are not the auth gate');
+    const searchStep = { id: 'search', action: 'type', selector: '#entry', value: 'complete-search',
+      requiredVisuals: ['summary', 'trend'], timeoutMs: 800 };
+    const searchHeld = await runOne({ url: fixture.url + '/search-held', steps: [searchStep] });
+    check(searchHeld.status === 'incomplete' && searchHeld.reason === 'step-deadline' &&
+      searchHeld.metrics.reportReadyMs === null && searchHeld.steps[0].durationMs === null &&
+      !searchHeld.spans.some(s => s.source === 'runner' && s.phase === 'interaction'),
+    'held full-value search cannot be accepted as a completed prefix');
+    const searchFinal = await runOne({ url: fixture.url + '/search-final', steps: [searchStep] });
+    check(searchFinal.status === 'complete' && searchFinal.steps[0].durationMs >= 250,
+      'search step duration includes the actual full-value request');
+    const searchRejected = await runOne({ url: fixture.url + '/search-sanitized', steps: [searchStep] });
+    check(searchRejected.status === 'failed' && searchRejected.reason === 'action-value-rejected' &&
+      Object.values(searchRejected.metrics).every(n => n === null) && searchRejected.spans.length === 0,
+    'sanitized value produces a scrubbed failed sample');
+    check(!JSON.stringify([searchHeld, searchFinal, searchRejected]).includes(searchStep.value),
+      'requested input stays ephemeral and out of result artifacts');
     const late = await runOne({ url: fixture.url + '/late-lcp', steps: [], timeoutMs: 2500 });
     check(late.status === 'complete' && late.metrics.lcpMs <= late.lcp.cutoffMs && late.metrics.lcpMs < 800, 'late LCP candidate after cutoff excluded');
     // Frames: a visible child 401/403 is a gate with no URL or marker; hidden or recovered children are not.
@@ -363,8 +379,12 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
         const outcome = await performStep(p, { id: `type-${type}`, action: 'type', selector: `#supported-${type}`,
           value, requiredVisuals: ['summary'] }, generation, Date.now() + 1000);
         generation = outcome.generation;
-        check(await p.evaluate(id => window.__fixtureLog.some(e => e.id === id && e.trusted && e.type === 'input'),
-          `supported-${type}`), `trusted typing allowlist: ${type}`);
+        check(await p.evaluate(({ id, value }) => {
+          const events = window.__fixtureLog.filter(e => e.id === id);
+          const element = document.getElementById(id);
+          return events.length === 1 && events[0].trusted && events[0].type === 'input' && events[0].value === value &&
+            ('value' in element ? element.value : element.textContent) === value;
+        }, { id: `supported-${type}`, value }), `one trusted full-value input: ${type}`);
       }
       const empty = await performStep(p, { id: 'empty', action: 'type', selector: '#supported-text',
         value: '', requiredVisuals: ['summary'] }, generation, Date.now() + 1000);
@@ -373,6 +393,63 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
       await assert.rejects(performStep(p, { id: 'empty', action: 'type', selector: '#supported-text',
         value: '', requiredVisuals: ['summary'] }, empty.generation, Date.now() + 500), { reason: 'action-no-op' });
       await ctx.close();
+    }
+    // Every trusted input starts work; there must be no prefix lifecycle in the final-value generation.
+    {
+      const ctx = await browser.newContext(), p = await ctx.newPage();
+      for (const path of ['/search-final', '/search-held']) {
+        await p.goto(fixture.url + path); await p.waitForFunction(() => window.__rayfinPulse);
+        const outcome = await performStep(p, searchStep, 1, Date.now() + 1000);
+        check(await p.evaluate(({ startMs, expected }) => {
+          const input = window.__fixtureLog.filter(e => e.id === 'entry');
+          return input.length === 1 && input[0].trusted && input[0].type === 'input' && input[0].value === expected &&
+            startMs >= input[0].at && startMs - input[0].at < 50 &&
+            window.__searchRequests.length === 1 && window.__searchRequests[0].full &&
+            window.__rayfinPulse.scope.generation === 2;
+        }, { startMs: outcome.startMs, expected: searchStep.value }), `one full-value dispatch arms exactly once: ${path}`);
+        if (path === '/search-final') {
+          await p.waitForFunction(() => Number.isFinite(window.__rayfinPulse.snapshot().visuals.trend?.readyMs));
+          check(await p.evaluate(startMs => {
+            const app = window.__rayfinPulse.snapshot(), request = window.__searchRequests[0];
+            return request.committedMs >= startMs + 250 && app.visuals.summary.dataMs >= request.committedMs &&
+              app.visuals.trend.readyMs >= request.committedMs;
+          }, outcome.startMs), 'recorded data/ready boundaries belong to the full search request');
+        } else {
+          await p.waitForTimeout(300);
+          check(await p.evaluate(() => window.__searchRequests[0].committedMs === null &&
+            Object.values(window.__rayfinPulse.snapshot().visuals).every(v => v.dataMs === null && v.readyMs === null)),
+          'held full search has no prefix data/ready lifecycle');
+        }
+      }
+      await p.goto(fixture.url); await p.waitForFunction(() => window.__rayfinPulse);
+      await p.locator('#entry').evaluate(e => e.maxLength = 3);
+      await assert.rejects(performStep(p, { ...searchStep }, 1, Date.now() + 500), { reason: 'action-value-rejected' });
+      check(await p.evaluate(() => window.__fixtureLog.filter(e => e.id === 'entry').length === 1 &&
+        window.__rayfinPulse.scope.generation === 1), 'maxlength-sanitized input does not arm a generation');
+      await p.goto(fixture.url); await p.waitForFunction(() => window.__rayfinPulse);
+      await p.locator('#entry').evaluate(e => e.type = 'number');
+      await assert.rejects(performStep(p, { ...searchStep }, 1, Date.now() + 500), { reason: 'action-value-rejected' });
+      check(await p.evaluate(() => document.getElementById('entry').value === '' &&
+        window.__rayfinPulse.scope.generation === 1), 'unaccepted numeric input is not reported as delivered');
+      await p.goto(fixture.url); await p.waitForFunction(() => window.__rayfinPulse);
+      const real = await p.locator('#entry').elementHandle();
+      let evaluations = 0, insertions = 0;
+      const proxy = {
+        isVisible: () => real.isVisible(), isEditable: () => real.isEditable(),
+        selectText: options => real.selectText(options), dispose: async () => {},
+        evaluate: async (fn, args) => {
+          if (++evaluations === 5) await new Promise(r => setTimeout(r, 200));
+          return real.evaluate(fn, args);
+        }
+      };
+      const delayedPage = { locator: () => ({ waitFor: async () => {}, elementHandle: async () => proxy }),
+        keyboard: { insertText: async text => { insertions++; await p.keyboard.insertText(text); } } };
+      await assert.rejects(performStep(delayedPage, searchStep, 1, Date.now() + 120), { reason: 'action-failed' });
+      await p.waitForTimeout(250);
+      check(insertions === 0 && await p.evaluate(() => document.getElementById('entry').value === '' &&
+        window.__fixtureLog.length === 0 && window.__rayfinPulse.scope.generation === 1),
+      'expired final preparation never sends insertText or arms later');
+      await real.dispose(); await ctx.close();
     }
     // Select matches Playwright visibility: opacity does not hide a native overlay control.
     {
@@ -459,7 +536,8 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
       check(pre.some(e => e.id === 'choice' && e.value === 'b') && pre.some(e => e.id === 'entry' && e.value === 'synthetic'), 'pre-dispatch app events carried the requested values');
       check(sel.generation === 2 && typ.generation === 3 && sel.startMs >= 1000 && typ.startMs >= sel.startMs, 'arming happened at the runner dispatch, not before');
       check(selDispatch.map(e => `${e.type}:${e.trusted}:${e.value}`).join() === 'input:false:b,change:false:b', 'select: runner-owned input+change dispatch');
-      check(typDispatch.length >= 1 && typDispatch.every(e => e.type === 'input' && e.trusted) && typDispatch.at(-1).value === 'synthetic', 'type: trusted keyboard input dispatch');
+      check(typDispatch.length === 1 && typDispatch[0].type === 'input' && typDispatch[0].trusted &&
+        typDispatch[0].value === 'synthetic', 'type: one trusted full-value input dispatch');
       await ctx.close();
     }
     dashboard = await openResults([cold, partial, cohort, { ...tabs0, label: 'tabs' }]);
@@ -549,6 +627,8 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
         'trusted-type-allowlist', 'native-type-rejected-before-mutation', 'queued-preparation-deadline', 'expired-listener',
         'disabled-text-to-date', 'focus-type-transition', 'trusted-empty-replacement', 'script-written-initial-frame',
         'rewritten-denied-frame', 'opacity-zero-select',
+        'held-full-search', 'final-value-search-duration', 'one-shot-trusted-input', 'rejected-sanitized-value',
+        'expired-insertText-preparation',
         'shell-then-large-visual', 'non-secure-http', 'reset-load', 'fail-late', 'mismatched-steps', 'large-suite-budget', 'stale', 'browser-only-fcp-anchor', 'no-paint', 'bin-aliases', 'launch-failure-recovery',
         'multi-file-compare', 'open-dashboard', 'nested-static', 'no-local-upload', 'mock-rum'] };
   } finally {

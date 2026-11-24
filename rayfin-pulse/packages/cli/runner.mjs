@@ -376,7 +376,7 @@ const until = async (check, deadline) => {
 };
 // Each step is attributed to the input Pulse itself dispatches:
 // - click: the first trusted pointerdown on the resolved target (Playwright's click);
-// - type: the first trusted input from native keyboard replacement; synthetic events never arm;
+// - type: one trusted input carrying the full replacement value; synthetic/prefix events never arm;
 // - select: a runner-owned dispatch that arms the SDK and then sets the option and fires input/change.
 // Work before dispatch cannot satisfy a step; unrelated work after a valid dispatch is not provably causal.
 export async function performStep(page, step, generation, deadline) {
@@ -439,7 +439,7 @@ export async function performStep(page, step, generation, deadline) {
         if (!(await readType()).supported) throw new Outcome('action-unsupported-control');
       }
       remaining();
-      await beforeDeadline(handle.evaluate((element, { id, required, type, expiresAt }) => {
+      await beforeDeadline(handle.evaluate((element, { id, required, type, expectedValue, expiresAt }) => {
         if (Date.now() >= expiresAt) return;
         window.__pulseArm?.cancel?.();
         const state = { token: null, error: false, startMs: null };
@@ -450,6 +450,10 @@ export async function performStep(page, step, generation, deadline) {
           if (Date.now() >= expiresAt) { state.cancel(); return; }
           if (!event.isTrusted || !event.composedPath().includes(element)) return;
           state.cancel();
+          if (type === 'input' && ('value' in element ? element.value : element.textContent) !== expectedValue) {
+            state.error = 'action-value-rejected';
+            return;
+          }
           try {
             state.token = { ...window.__rayfinPulse.beginInteraction(id, required) };
             state.startMs = window.__rayfinPulse.snapshot().startMs;
@@ -458,21 +462,28 @@ export async function performStep(page, step, generation, deadline) {
         window.addEventListener(type, listener, true);
         timer = setTimeout(state.cancel, Math.max(0, expiresAt - Date.now()));
       }, { id: step.id, required: step.requiredVisuals, type: step.action === 'click' ? 'pointerdown' : 'input',
-        expiresAt: deadline }), deadline);
+        expectedValue: step.action === 'type' ? step.value : null, expiresAt: deadline }), deadline);
       const options = { timeout: remaining() };
       if (step.action === 'click') await handle.click(options);
       if (step.action === 'type') {
         if (!(await readType()).supported) throw new Outcome('action-unsupported-control');
         // Never call fill: its live-type dispatch can switch to a synthetic native-control setter.
         if (step.value === '') await handle.press('Backspace', { timeout: remaining() });
-        else await handle.type(step.value, { timeout: remaining() });
+        else {
+          remaining();
+          await beforeDeadline(page.keyboard.insertText(step.value), deadline);
+        }
+        const accepted = await readType();
+        if (!accepted.supported) throw new Outcome('action-unsupported-control');
+        if (accepted.value !== step.value) throw new Outcome('action-value-rejected');
       }
       arm = await beforeDeadline(page.evaluate(() => {
         const state = window.__pulseArm;
         return state ? { token: state.token, error: state.error, startMs: state.startMs } : null;
       }), deadline)
         .catch(() => { throw new Outcome('action-failed'); });
-      if (!arm || arm.error) throw new Outcome(arm?.error ? 'invalid-instrumentation' : 'action-not-observed');
+      if (!arm || arm.error) throw new Outcome(typeof arm?.error === 'string' ? arm.error :
+        arm?.error ? 'invalid-instrumentation' : 'action-not-observed');
       if (!arm.token) throw new Outcome('action-not-observed');
     }
   } catch (error) {

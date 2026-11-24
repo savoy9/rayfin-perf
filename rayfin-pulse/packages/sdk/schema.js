@@ -36,7 +36,8 @@ export const reasonStatus = {
   'wrong-report': 'failed', 'wrong-document': 'failed', 'http-error': 'failed', 'navigation-error': 'failed',
   'invalid-instrumentation': 'failed', 'visual-failed': 'failed', 'primer-failed': 'failed',
   'action-target-missing': 'failed', 'action-target-ambiguous': 'failed', 'action-not-observed': 'failed',
-  'action-failed': 'failed', 'action-no-op': 'failed', 'action-unsupported-control': 'failed', 'frame-uninspectable': 'failed'
+  'action-failed': 'failed', 'action-no-op': 'failed', 'action-unsupported-control': 'failed',
+  'action-value-rejected': 'failed', 'frame-uninspectable': 'failed'
 };
 // One byte budget shared by the writer (run/CLI) and every reader (compare, open, browser import).
 export const MAX_RESULT_BYTES = 10 * 1024 * 1024;
