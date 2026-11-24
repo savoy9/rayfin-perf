@@ -112,7 +112,8 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
     // Frames: a visible child 401/403 is a gate with no URL or marker; hidden or recovered children are not.
     for (const [path, status, reason] of [['/frame-denied', 'auth-required', 'auth-gate'], ['/frame-late-denied', 'auth-required', 'auth-gate'],
       ['/frame-denied-hidden', 'complete', 'ready'], ['/frame-recover', 'complete', 'ready'],
-      ['/frame-same-recover', 'complete', 'ready'], ['/frame-held', 'auth-required', 'auth-gate']]) {
+      ['/frame-same-recover', 'complete', 'ready'], ['/frame-held', 'auth-required', 'auth-gate'],
+      ['/frame-written', 'complete', 'ready'], ['/frame-denied-written', 'auth-required', 'auth-gate']]) {
       const s = await runOne({ url: fixture.url + path });
       check(s.status === status && s.reason === reason, `frame ${path}: ${s.status}/${s.reason}`);
       if (status !== 'complete') check(!s.spans.length && Object.values(s.metrics).every(n => n === null), `frame ${path} scrubbed`);
@@ -184,7 +185,11 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
       ['disabled-group', { url: fixture.url + '/disabled-group', steps: [
         { id: 'choice', action: 'select', selector: '#choice', value: 'b', requiredVisuals: ['summary'], timeoutMs: 300 }] }, 'failed', 'action-failed'],
       ['native-type', { steps: [
-        { id: 'native', action: 'type', selector: '#native', value: '2026-02-03', requiredVisuals: ['summary'] }] }, 'failed', 'action-unsupported-control']
+        { id: 'native', action: 'type', selector: '#native', value: '2026-02-03', requiredVisuals: ['summary'] }] }, 'failed', 'action-unsupported-control'],
+      ['changing-type', { url: fixture.url + '/changing-type', steps: [
+        { id: 'entry', action: 'type', selector: '#entry', value: '2026-02-03', requiredVisuals: ['summary'] }] }, 'failed', 'action-unsupported-control'],
+      ['opacity-select', { url: fixture.url + '/opacity-select', steps: [
+        { id: 'choice', action: 'select', selector: '#choice', value: 'b', requiredVisuals: ['summary', 'trend'] }] }, 'complete', 'ready']
     ]) {
       const s = await runOne(extra);
       check(s.status === status && s.reason === reason, `fail closed ${name}: ${s.status}/${s.reason}`);
@@ -307,7 +312,7 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
         'committed recovery clears denial, not its request or body completion');
       fixture.releaseHeld(); await ctx.close();
     }
-    // The installed Playwright version has one trusted typing path and a separate synthetic native-control path.
+    // Typing uses only Playwright's keyboard path, never fill's live-type synthetic setter.
     {
       check(require('playwright-core/package.json').version === '1.58.2', 'input qualification uses installed Playwright 1.58.2');
       const ctx = await browser.newContext(), p = await ctx.newPage();
@@ -322,6 +327,26 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
       check(await p.evaluate(() => document.getElementById('native').value === '2026-01-01' &&
         !window.__fixtureLog.some(e => e.id === 'native') && window.__rayfinPulse.scope.generation === 1),
       'rejected native type has unchanged value, no input and no armed scope');
+      await p.goto(fixture.url + '/changing-type'); await p.waitForFunction(() => window.__rayfinPulse);
+      check(await p.evaluate(() => document.getElementById('entry').type === 'text' &&
+        document.getElementById('entry').disabled), 'changing input starts as disabled text');
+      await assert.rejects(performStep(p, { id: 'entry', action: 'type', selector: '#entry', value: '2026-02-03',
+        requiredVisuals: ['summary'] }, 1, Date.now() + 1500), { reason: 'action-unsupported-control' });
+      check(await p.evaluate(() => window.__typeChanged && document.getElementById('entry').type === 'date' &&
+        document.getElementById('entry').value === '2026-01-01' && window.__fixtureLog.length === 0 &&
+        window.__rayfinPulse.scope.generation === 1),
+      'text-to-date transition leaves date value, events and scope untouched');
+      await p.goto(fixture.url); await p.waitForFunction(() => window.__rayfinPulse);
+      await p.evaluate(() => {
+        const entry = document.getElementById('entry');
+        entry.addEventListener('focus', () => { entry.type = 'date'; entry.value = '2026-01-01'; }, { once: true });
+      });
+      await assert.rejects(performStep(p, { id: 'entry', action: 'type', selector: '#entry', value: '2026-02-03',
+        requiredVisuals: ['summary'] }, 1, Date.now() + 500), { reason: 'action-unsupported-control' });
+      check(await p.evaluate(() => document.getElementById('entry').value === '2026-01-01' &&
+        window.__fixtureLog.length === 0 && window.__rayfinPulse.scope.generation === 1),
+      'focus-time native type change cannot reach a synthetic setter');
+      await p.goto(fixture.url); await p.waitForFunction(() => window.__rayfinPulse);
       const controls = ['text', 'email', 'number', 'password', 'search', 'tel', 'url', 'textarea', 'contenteditable'];
       await p.evaluate(controls => {
         for (const type of controls) {
@@ -340,6 +365,40 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
         generation = outcome.generation;
         check(await p.evaluate(id => window.__fixtureLog.some(e => e.id === id && e.trusted && e.type === 'input'),
           `supported-${type}`), `trusted typing allowlist: ${type}`);
+      }
+      const empty = await performStep(p, { id: 'empty', action: 'type', selector: '#supported-text',
+        value: '', requiredVisuals: ['summary'] }, generation, Date.now() + 1000);
+      check(empty.generation === generation + 1 && await p.locator('#supported-text').inputValue() === '',
+        'empty replacement uses trusted deletion');
+      await assert.rejects(performStep(p, { id: 'empty', action: 'type', selector: '#supported-text',
+        value: '', requiredVisuals: ['summary'] }, empty.generation, Date.now() + 500), { reason: 'action-no-op' });
+      await ctx.close();
+    }
+    // Select matches Playwright visibility: opacity does not hide a native overlay control.
+    {
+      const ctx = await browser.newContext(), p = await ctx.newPage();
+      await p.goto(fixture.url + '/frame-written');
+      const written = p.frames().find(f => f.parentFrame());
+      check(await written.evaluate(() => location.href === parent.location.href &&
+        performance.getEntriesByType('navigation')[0]?.name === 'about:blank' &&
+        performance.getEntriesByType('navigation')[0]?.responseStatus === 0 &&
+        !frameElement.hasAttribute('src') && !frameElement.hasAttribute('srcdoc')),
+      'written initial frame inherits parent URL but has positive about-blank navigation evidence');
+      await p.goto(fixture.url + '/opacity-select'); await p.waitForFunction(() => window.__rayfinPulse);
+      check(await p.locator('#choice').isVisible(), 'opacity-zero select is visible by Playwright actionability');
+      const selected = await performStep(p, { id: 'choice', action: 'select', selector: '#choice', value: 'b',
+        requiredVisuals: ['summary'] }, 1, Date.now() + 500);
+      check(selected.generation === 2 && await p.evaluate(() => document.getElementById('choice').value === 'b' &&
+        window.__fixtureLog.filter(e => e.id === 'choice').map(e => e.type).join() === 'input,change'),
+      'opacity-zero select dispatches once and arms');
+      for (const hidden of ['display:none', 'visibility:hidden', 'width:0;height:0;padding:0;border:0']) {
+        await p.goto(fixture.url); await p.waitForFunction(() => window.__rayfinPulse);
+        await p.locator('#choice').evaluate((e, style) => e.style.cssText = style, hidden);
+        await assert.rejects(performStep(p, { id: 'choice', action: 'select', selector: '#choice', value: 'b',
+          requiredVisuals: ['summary'] }, 1, Date.now() + 100), { reason: 'action-failed' });
+        check(await p.evaluate(() => document.getElementById('choice').value === 'a' &&
+          window.__fixtureLog.length === 0 && window.__rayfinPulse.scope.generation === 1),
+        `select still rejects hidden/zero-size control: ${hidden}`);
       }
       await ctx.close();
     }
@@ -400,7 +459,7 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
       check(pre.some(e => e.id === 'choice' && e.value === 'b') && pre.some(e => e.id === 'entry' && e.value === 'synthetic'), 'pre-dispatch app events carried the requested values');
       check(sel.generation === 2 && typ.generation === 3 && sel.startMs >= 1000 && typ.startMs >= sel.startMs, 'arming happened at the runner dispatch, not before');
       check(selDispatch.map(e => `${e.type}:${e.trusted}:${e.value}`).join() === 'input:false:b,change:false:b', 'select: runner-owned input+change dispatch');
-      check(typDispatch.length >= 1 && typDispatch.every(e => e.type === 'input' && e.trusted) && typDispatch.at(-1).value === 'synthetic', 'type: trusted input dispatch');
+      check(typDispatch.length >= 1 && typDispatch.every(e => e.type === 'input' && e.trusted) && typDispatch.at(-1).value === 'synthetic', 'type: trusted keyboard input dispatch');
       await ctx.close();
     }
     dashboard = await openResults([cold, partial, cohort, { ...tabs0, label: 'tabs' }]);
@@ -488,6 +547,8 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
         'frame-visible-denied', 'frame-hidden-denied', 'frame-recover', 'frame-late-denied', 'late-fcp-frozen', 'near-deadline',
         'frame-held-before-commit', 'frame-same-url-recovery', 'delayed-options', 'disabled-optgroup',
         'trusted-type-allowlist', 'native-type-rejected-before-mutation', 'queued-preparation-deadline', 'expired-listener',
+        'disabled-text-to-date', 'focus-type-transition', 'trusted-empty-replacement', 'script-written-initial-frame',
+        'rewritten-denied-frame', 'opacity-zero-select',
         'shell-then-large-visual', 'non-secure-http', 'reset-load', 'fail-late', 'mismatched-steps', 'large-suite-budget', 'stale', 'browser-only-fcp-anchor', 'no-paint', 'bin-aliases', 'launch-failure-recovery',
         'multi-file-compare', 'open-dashboard', 'nested-static', 'no-local-upload', 'mock-rum'] };
   } finally {

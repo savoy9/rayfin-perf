@@ -291,10 +291,10 @@ test('fitResult keeps interactions, truncates optional spans truthfully and reje
   assert.throws(()=>fitResult(r,1000),/result-too-large/);
 });
 test('frame gate: visible 401/403 child gates, hidden child does not, uninspectable visible child is not absence',async()=>{
-  const frame=({status,visible=true,url='http://127.0.0.1/x',broken=false,detached=false})=>{
+  const frame=({status,visible=true,url='http://127.0.0.1/x',broken=false,detached=false,scriptCreatedInitial=false})=>{
     const f={url:()=>url,isDetached:()=>detached,parentFrame:()=>main,
       frameElement:async()=>{if(broken)throw new Error('gone');return {evaluate:async()=>visible,dispose:async()=>{}};},
-      evaluate:async()=>{if(broken)throw new Error('gone');return {docId:'owned-document',status,authSeen:false,blank:false};},status};
+      evaluate:async()=>{if(broken)throw new Error('gone');return {docId:'owned-document',status,authSeen:false,blank:false,scriptCreatedInitial};},status};
     return f;
   };
   const main={parentFrame:()=>null};
@@ -307,11 +307,14 @@ test('frame gate: visible 401/403 child gates, hidden child does not, uninspecta
   assert.equal(await gate([frame({status:200})]),false);
   assert.equal(await gate([frame({status:403,detached:true})]),false);
   await assert.rejects(gate([frame({status:0})]),{reason:'frame-uninspectable'});
+  assert.equal(await gate([frame({status:0,scriptCreatedInitial:true})]),false);
+  assert.equal(await gate([frame({status:403,scriptCreatedInitial:true})]),true);
+  await assert.rejects(gate([frame({status:null,scriptCreatedInitial:true})]),{reason:'frame-uninspectable'});
   await assert.rejects(gate([frame({status:200,broken:true})]),{reason:'frame-uninspectable'});
 });
 test('step deadline bounds stalled actionability and prevents dispatch after exhausted preparation',async()=>{
   let fills=0,clicks=0,disposed=0;
-  const handle={evaluate:async()=>true,isEditable:()=>new Promise(()=>{}),
+  const handle={evaluate:async()=>({supported:true,value:''}),isVisible:async()=>true,isEditable:()=>new Promise(()=>{}),
     fill:async()=>fills++,click:async()=>clicks++,dispose:async()=>disposed++};
   const page={locator:()=>({waitFor:async()=>{},elementHandle:async()=>handle})};
   const started=Date.now();

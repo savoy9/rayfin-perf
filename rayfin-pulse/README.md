@@ -109,18 +109,29 @@ For each declared interaction the runner arms `beginInteraction(step.id,
 step.requiredVisuals)` bound to the input Pulse itself dispatches, never while
 Playwright waits for actionability: `click` arms on the first trusted
 `pointerdown` from Playwright's click on the resolved element; `type` waits until
-the control is editable and arms on the first trusted `input` from Playwright's
-`fill`. The beta supports only text-capable input types (`text`, `email`,
+the control is visible/editable and arms on the first trusted keyboard `input`.
+It selects the existing text, then uses Playwright's bounded keyboard typing
+path (or Backspace for an empty replacement), **never `fill`**. The beta supports
+only text-capable input types (`text`, `email`,
 `number`, `password`, `search`, `tel`, `url`), textarea and contenteditable on
 this trusted typing path. Other controls (including date/time/color/range) fail
-with `action-unsupported-control` **before** `fill` can mutate them; there is no
-synthetic typing fallback. `select` is **runner-owned**: once the single-select control is visible
+with `action-unsupported-control` before typing; the type is rechecked after
+actionability and focus/selection. There is no synthetic native-control setter
+fallback, even if the live type changes. This is native per-key input, not a
+single atomic value replacement; apps can observe intermediate values. Controls
+must remain attached, focused and type-stable during dispatch. Arbitrary DOM,
+focus or type changes after the final check are not deterministic and may cause
+ordinary native keyboard effects; they are not covered by the pre-dispatch
+rejection guarantee. `select` is **runner-owned**: once the single-select control is visible
 and enabled and the requested option exists and is enabled, one in-page call arms
 the SDK, selects the option and dispatches `input` then `change` (bubbling,
 **untrusted** events with ordinary DOM semantics). App-generated or earlier events
 on the same control, even with the requested value, never arm a step. A
 requested value equal to the current value is `action-no-op` (failed); a
-control that never becomes actionable is `action-failed`. Work completing after
+control that never becomes actionable is `action-failed`. Select follows
+Playwright visibility: `opacity:0` alone is allowed, but hidden, detached,
+zero-size or disabled controls are not. Auth-frame visibility remains stricter.
+Work completing after
 a valid dispatch is attributed to the step's generation but is **not provably
 caused** by the input. A step's cohort may name pool visuals absent at load (for example a tab). The app event handler captures
 `pulse.scope` once before starting its new async work, then uses that token for
@@ -159,8 +170,8 @@ extending the observation window.
 }
 ```
 
-`select` and `type` use `value` (see attribution above; `type` is one `fill`
-input event, not character-by-character typing). Each step must declare a
+`select` and `type` use `value` (see native keyboard replacement and attribution
+above). Each step must declare a
 nonempty subset of `visualPool` (default: `requiredVisuals`). Optional
 `targetId` is a reviewed safe code naming the target; it is never derived from
 the URL, and comparisons of unidentified targets withhold deltas. `spanBudget`
@@ -202,6 +213,11 @@ pending requests or responses. A replacement request, redirect or same-document
 URL update cannot clear a committed denial; an actually committed recovery
 (including same-URL reload) can. Hidden and detached frames do not gate.
 Missing/unsupported committed status fails closed for non-blank child documents.
+A narrowly identified src-less initial frame populated by `document.open/write`
+is allowed even if its URL inherits the parent's: its nonce must originate in
+`about:blank`, its Navigation Timing entry must remain `about:blank` with status
+0, and its owner must have no `src`/`srcdoc`. This does not exempt a real HTTP
+navigation with unknown status or a rewritten 401/403 document.
 A still-attached frame whose visibility or
 content cannot be inspected is not treated as absence: the sample fails with
 `frame-uninspectable` and no timings. The per-document nonce uses

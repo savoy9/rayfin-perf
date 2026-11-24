@@ -14,6 +14,9 @@ function observe(auth) {
   };
   // getRandomValues (unlike randomUUID) is available in non-secure plain-HTTP documents too.
   const docId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+  const initialNavigation = performance.getEntriesByType('navigation')[0];
+  const initialBlankDocument = window !== window.top && location.href === 'about:blank' &&
+    initialNavigation?.name === 'about:blank' && initialNavigation.responseStatus === 0;
   const lcp = [], tasks = [];
   let droppedTasks = 0, seenAuth = false;
   const selectors = ['[data-rayfin-auth]', ...auth.flatMap(r => r.selector ? [r.selector] : [])];
@@ -59,6 +62,8 @@ function observe(auth) {
     if (fcp !== null) add('navigation-to-fcp', 0, fcp);
     return { docId, authSeen: checkAuth(), support, now: performance.now(),
       responseStatus: nav?.responseStatus ?? null,
+      scriptCreatedInitial: initialBlankDocument && nav?.name === 'about:blank' && nav.responseStatus === 0 &&
+        !!window.frameElement && !window.frameElement.hasAttribute('src') && !window.frameElement.hasAttribute('srcdoc'),
       ttfbMs: nav?.responseStart > 0 ? nav.responseStart : null, fcpMs: support.paint ? fcp : null,
       lcp: [...lcp], tasks: [...tasks], droppedTasks, navSpans,
       // Header-only transfer of a non-empty body means the document was revalidated (304) from cache.
@@ -113,13 +118,15 @@ async function inspectFrame(frame, c) {
     const document = await frame.evaluate(() => {
       const browser = window.__pulseBrowser?.();
       return { docId: browser?.docId, authSeen: browser?.authSeen,
-        status: browser?.responseStatus, blank: ['about:blank', 'about:srcdoc'].includes(location.href) };
+        status: browser?.responseStatus, scriptCreatedInitial: browser?.scriptCreatedInitial,
+        blank: ['about:blank', 'about:srcdoc'].includes(location.href) };
     });
     // Navigation timing belongs to the committed document, not a pending request/response.
     // It also survives same-document URL updates and changes on same-URL replacement.
     if (!document.docId) return 'unknown';
     if (document.authSeen || [401, 403].includes(document.status)) return 'gate';
-    if (!document.blank && !(document.status > 0)) return 'unknown';
+    const writtenInitial = document.scriptCreatedInitial === true && document.status === 0;
+    if (!document.blank && !writtenInitial && !(document.status > 0)) return 'unknown';
     return 'clear';
   } catch { return frame.isDetached() ? 'clear' : 'unknown'; }
 }
@@ -369,7 +376,7 @@ const until = async (check, deadline) => {
 };
 // Each step is attributed to the input Pulse itself dispatches:
 // - click: the first trusted pointerdown on the resolved target (Playwright's click);
-// - type: the first trusted input event on the target (Playwright's fill); synthetic events never arm;
+// - type: the first trusted input from native keyboard replacement; synthetic events never arm;
 // - select: a runner-owned dispatch that arms the SDK and then sets the option and fires input/change.
 // Work before dispatch cannot satisfy a step; unrelated work after a valid dispatch is not provably causal.
 export async function performStep(page, step, generation, deadline) {
@@ -395,7 +402,7 @@ export async function performStep(page, step, generation, deadline) {
           if (Date.now() >= expiresAt) return { error: 'action-failed' };
           if (!(element instanceof HTMLSelectElement) || element.multiple) return { error: 'action-unsupported-control' };
           const rect = element.getBoundingClientRect();
-          if (!element.isConnected || !element.checkVisibility({ visibilityProperty: true, opacityProperty: true }) ||
+          if (!element.isConnected || !element.checkVisibility({ visibilityProperty: true }) ||
             rect.width < 2 || rect.height < 2 || element.matches(':disabled')) return { waiting: true };
           const option = [...element.options].find(o => o.value === value);
           if (!option || option.matches(':disabled')) return { waiting: true };
@@ -416,15 +423,20 @@ export async function performStep(page, step, generation, deadline) {
       if (!selection) throw new Outcome('action-failed');
       if (arm.error) throw new Outcome(arm.error);
     } else {
+      const readType = () => beforeDeadline(handle.evaluate(element => ({
+        supported: element instanceof HTMLInputElement ?
+          ['text', 'email', 'number', 'password', 'search', 'tel', 'url'].includes(element.type) :
+          element instanceof HTMLTextAreaElement || element.isContentEditable,
+        value: 'value' in element ? element.value : element.textContent
+      })), deadline);
       if (step.action === 'type') {
-        const supported = await beforeDeadline(handle.evaluate(element =>
-          element instanceof HTMLInputElement ?
-            ['text', 'email', 'number', 'password', 'search', 'tel', 'url'].includes(element.type) :
-            element instanceof HTMLTextAreaElement || element.isContentEditable), deadline);
-        if (!supported) throw new Outcome('action-unsupported-control');
-        if (!await until(() => handle.isEditable(), deadline)) throw new Outcome('action-failed');
-        const prior = await beforeDeadline(handle.evaluate(e => 'value' in e ? e.value : e.textContent), deadline);
-        if (prior === step.value) throw new Outcome('action-no-op');
+        if (!(await readType()).supported) throw new Outcome('action-unsupported-control');
+        if (!await until(async () => await handle.isVisible() && await handle.isEditable(), deadline)) throw new Outcome('action-failed');
+        const current = await readType();
+        if (!current.supported) throw new Outcome('action-unsupported-control');
+        if (current.value === step.value) throw new Outcome('action-no-op');
+        await handle.selectText({ timeout: remaining() });
+        if (!(await readType()).supported) throw new Outcome('action-unsupported-control');
       }
       remaining();
       await beforeDeadline(handle.evaluate((element, { id, required, type, expiresAt }) => {
@@ -449,7 +461,12 @@ export async function performStep(page, step, generation, deadline) {
         expiresAt: deadline }), deadline);
       const options = { timeout: remaining() };
       if (step.action === 'click') await handle.click(options);
-      if (step.action === 'type') await handle.fill(step.value, options);
+      if (step.action === 'type') {
+        if (!(await readType()).supported) throw new Outcome('action-unsupported-control');
+        // Never call fill: its live-type dispatch can switch to a synthetic native-control setter.
+        if (step.value === '') await handle.press('Backspace', { timeout: remaining() });
+        else await handle.type(step.value, { timeout: remaining() });
+      }
       arm = await beforeDeadline(page.evaluate(() => {
         const state = window.__pulseArm;
         return state ? { token: state.token, error: state.error, startMs: state.startMs } : null;

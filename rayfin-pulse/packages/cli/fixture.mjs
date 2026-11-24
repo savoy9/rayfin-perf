@@ -12,7 +12,8 @@ const frames = {
   '/frame-recover': '<iframe id="child" src="/denied" width="300" height="80" style="display:none"></iframe>',
   '/frame-late-denied': '<iframe id="child" src="/ok-frame" width="300" height="80"></iframe>',
   '/frame-held': '<iframe id="child" width="300" height="80" style="display:none"></iframe>',
-  '/frame-same-recover': '<iframe id="child" width="300" height="80" style="display:none"></iframe>'
+  '/frame-same-recover': '<iframe id="child" width="300" height="80" style="display:none"></iframe>',
+  '/frame-denied-written': '<iframe id="child" src="/denied" width="300" height="80"></iframe>'
 };
 const locked = path => path === '/locked' || path === '/unrelated-input' ? ' disabled' : '';
 const page = path => `<!doctype html><html><head><style>
@@ -79,6 +80,24 @@ const page = path => `<!doctype html><html><head><style>
     setTimeout(()=>{child.src='/ok-frame';},30);
   }
   if(path==='/frame-late-denied')setTimeout(()=>{document.getElementById('child').src='/denied';},150);
+  if(path==='/frame-written'){
+    const child=document.createElement('iframe');child.id='child';document.body.append(child);
+    child.contentDocument.open();child.contentDocument.write('<p>Owned script-created initial document</p>');child.contentDocument.close();
+  }
+  if(path==='/frame-denied-written'){
+    const child=document.getElementById('child');
+    child.onload=()=>{
+      child.onload=null;
+      child.contentDocument.open();child.contentDocument.write('<p>Owned rewritten denial</p>');child.contentDocument.close();
+    };
+  }
+  if(path==='/opacity-select')document.getElementById('choice').style.opacity='0';
+  if(path==='/changing-type'){
+    const entry=document.getElementById('entry');entry.disabled=true;
+    setTimeout(()=>{
+      entry.type='date';entry.value='2026-01-01';entry.disabled=false;window.__typeChanged=true;
+    },650);
+  }
   if(path==='/frame-held'){
     const child=document.getElementById('child');
     child.onload=()=>{
