@@ -1,6 +1,6 @@
 name: Rayfin exact-package acceptance
 
-# Dormant template. Activate only in the approved private repository.
+# Manual until account-level paid Actions overages are confirmed blocked.
 on: workflow_dispatch
 
 permissions:
