@@ -114,7 +114,8 @@ export function createRum(config) {
   invariant(!enabled || typeof onFlush === 'function', 'rum-transport-required');
   // One decision per client lifetime: retain this client for the application session.
   const sampled = enabled && crypto.getRandomValues(new Uint32Array(1))[0] / 4294967296 < sampleRate;
-  const sessionId = sampled ? crypto.randomUUID() : null;
+  const sessionId = sampled ? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    n => n.toString(16).padStart(2, '0')).join('') : null;
   let queue = [], dropped = 0, sending = false, disposed = false;
   const record = event => {
     if (!sampled || disposed) return false;

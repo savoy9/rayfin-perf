@@ -36,8 +36,10 @@ export const reasonStatus = {
   'wrong-report': 'failed', 'wrong-document': 'failed', 'http-error': 'failed', 'navigation-error': 'failed',
   'invalid-instrumentation': 'failed', 'visual-failed': 'failed', 'primer-failed': 'failed',
   'action-target-missing': 'failed', 'action-target-ambiguous': 'failed', 'action-not-observed': 'failed',
-  'action-failed': 'failed'
+  'action-failed': 'failed', 'action-no-op': 'failed', 'frame-uninspectable': 'failed'
 };
+// One byte budget shared by the writer (run/CLI) and every reader (compare, open, browser import).
+export const MAX_RESULT_BYTES = 10 * 1024 * 1024;
 export const statuses = ['complete', 'not-instrumented', 'incomplete', 'auth-required', 'failed'];
 // Minimum export budget: browser navigation phases, layout and one interaction per step.
 export const minSpanBudget = steps => 8 + steps;
@@ -81,7 +83,11 @@ function validateConditions(c) {
 function validateLcp(sample, c) {
   const { lcp, metrics, support } = sample;
   exact(lcp, ['state', 'anchor', 'anchorMs', 'cutoffMs', 'observedUntilMs', 'windowMs']);
-  invariant(['settled', 'deadline', 'unsupported', 'not-observed'].includes(lcp.state), 'invalid-lcp');
+  // Instrumented runs settle after report readiness; browser-only runs only ever observe a bounded
+  // window after FCP, so their LCP is explicitly window-limited rather than settled.
+  invariant(['settled', 'window-limited', 'deadline', 'unsupported', 'not-observed'].includes(lcp.state), 'invalid-lcp');
+  invariant(lcp.state !== 'settled' || c.mode === 'instrumented', 'invalid-lcp');
+  invariant(lcp.state !== 'window-limited' || c.mode === 'browser-only', 'invalid-lcp');
   invariant([lcp.anchorMs, lcp.cutoffMs, lcp.observedUntilMs].every(nullableFinite) &&
     lcp.windowMs === c.settleMs, 'inconsistent-lcp-window');
   invariant(lcp.observedUntilMs === null || lcp.observedUntilMs <= c.timeoutMs, 'observation-outside-deadline');
@@ -95,8 +101,13 @@ function validateLcp(sample, c) {
     if (lcp.anchor === 'fcp') invariant(metrics.fcpMs !== null && close(lcp.anchorMs, metrics.fcpMs), 'invalid-lcp-anchor');
     if (metrics.reportReadyMs !== null) invariant(close(lcp.anchorMs, metrics.reportReadyMs), 'invalid-lcp-anchor');
   }
-  if (metrics.lcpMs !== null) invariant(lcp.state === 'settled', 'unsettled-lcp-timing');
-  if (lcp.state === 'settled') {
+  const closed = ['settled', 'window-limited'].includes(lcp.state);
+  if (metrics.lcpMs !== null) invariant(closed, 'unsettled-lcp-timing');
+  // Load metrics are frozen at the cutoff (or the last observation if it was never reached).
+  const limit = lcp.observedUntilMs === null ? null :
+    lcp.cutoffMs !== null && lcp.observedUntilMs >= lcp.cutoffMs ? lcp.cutoffMs : lcp.observedUntilMs;
+  invariant(Object.values(metrics).every(n => n === null || (limit !== null && n <= limit + 0.01)), 'metric-outside-window');
+  if (closed) {
     invariant(support.lcp && lcp.anchor !== null && lcp.observedUntilMs >= lcp.cutoffMs &&
       (metrics.lcpMs === null || metrics.lcpMs <= lcp.cutoffMs), 'unsettled-lcp-window');
   }
@@ -152,7 +163,7 @@ function validateSample(sample, c, stepIds) {
         ['settled', 'unsupported'].includes(sample.lcp.state), 'inconsistent-complete');
       break;
     case 'browser-only':
-      invariant(c.mode === 'browser-only' && ['settled', 'unsupported'].includes(sample.lcp.state) &&
+      invariant(c.mode === 'browser-only' && ['window-limited', 'unsupported'].includes(sample.lcp.state) &&
         sample.lcp.anchor === 'fcp', 'inconsistent-browser-only');
       break;
     case 'no-paint': case 'paint-unsupported':
@@ -220,6 +231,9 @@ export function summarize(result) {
     statusCounts: counts(result.samples.map(s => s.status)),
     reasonCounts: counts(result.samples.map(s => s.reason)),
     truncatedSamples: result.samples.filter(s => s.truncatedSpans > 0).length,
+    // Browser-only LCP is the largest paint inside a bounded window after FCP, not a final LCP.
+    lcpWindow: { anchor: c.mode === 'browser-only' ? 'fcp' : 'report-ready', windowMs: c.settleMs,
+      limited: c.mode === 'browser-only' },
     metrics: Object.fromEntries(metricNames.map(name =>
       [name, distribution(result.samples.map(s => s.metrics[name]).filter(v => v !== null))])),
     steps: Object.fromEntries(c.steps.map(step => [step.id, distribution(result.samples
@@ -256,16 +270,50 @@ export function compare(results) {
       metrics: Object.fromEntries(metricNames.map(name => {
         const a = baseSummary.metrics[name], b = summary.metrics[name];
         let reason = blocker;
+        // LCP deltas need every sample closed under the same window semantics (equal conditions).
+        const closedState = base.conditions.mode === 'browser-only' ? 'window-limited' : 'settled';
         if (!reason && name === 'lcpMs' && [...base.samples, ...candidate.samples].some(s =>
-          s.lcp.state !== 'settled' || s.metrics.lcpMs === null)) reason = 'incompatible-lcp-coverage';
+          s.lcp.state !== closedState || s.metrics.lcpMs === null)) reason = 'incompatible-lcp-coverage';
         reason ??= coverageReason(a, b, base.samples.length, candidate.samples.length);
         return [name, delta(a, b, reason)];
       })),
-      steps: Object.fromEntries(base.conditions.steps.map(step => {
-        const a = baseSummary.steps[step.id], b = summary.steps[step.id] ?? distribution([]);
-        const reason = blocker ?? coverageReason(a, b, base.samples.length, candidate.samples.length);
-        return [step.id, delta(a, b, reason)];
+      lcpWindow: { baseline: baseSummary.lcpWindow, candidate: summary.lcpWindow },
+      // Ordered union: baseline steps first, then candidate-only steps; a missing side withholds the delta.
+      steps: Object.fromEntries(stepUnion(base, candidate).map(id => {
+        const a = baseSummary.steps[id] ?? null, b = summary.steps[id] ?? null;
+        const reason = !a ? 'missing-in-baseline' : !b ? 'missing-in-candidate' :
+          blocker ?? coverageReason(a, b, base.samples.length, candidate.samples.length);
+        return [id, { baseline: a, candidate: b, deltaMs: reason ? null : b.p50 - a.p50, reason }];
       }))
     };
   });
+}
+export function stepUnion(base, candidate) {
+  const order = base.conditions.steps.map(s => s.id);
+  for (const s of candidate.conditions.steps) if (!order.includes(s.id)) order.push(s.id);
+  return order;
+}
+export const serializeResult = result => `${JSON.stringify(result, null, 2)}\n`;
+const byteLength = text => new TextEncoder().encode(text).length;
+// Fit a valid result inside the shared reader budget by dropping optional (non-interaction) spans from
+// the end of each sample, counting every dropped span truthfully. Throws if even zero optional spans fail.
+export function fitResult(result, maxBytes = MAX_RESULT_BYTES) {
+  validateResult(result);
+  if (byteLength(serializeResult(result)) <= maxBytes) return result;
+  const capped = cap => ({ ...result, samples: result.samples.map(sample => {
+    const required = sample.spans.filter(s => s.phase === 'interaction');
+    const optional = sample.spans.filter(s => s.phase !== 'interaction');
+    const kept = optional.slice(0, cap);
+    const keep = new Set([...required, ...kept]);
+    return { ...sample, spans: sample.spans.filter(s => keep.has(s)),
+      truncatedSpans: sample.truncatedSpans + optional.length - kept.length };
+  }) });
+  const fits = cap => byteLength(serializeResult(capped(cap))) <= maxBytes;
+  invariant(fits(0), 'result-too-large');
+  let lo = 0, hi = Math.max(...result.samples.map(s => s.spans.length));
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid; else hi = mid - 1;
+  }
+  return validateResult(capped(lo));
 }

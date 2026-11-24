@@ -37,14 +37,15 @@ async function staticHost(folder, prefix) {
 export async function acceptance(consumer = resolve(import.meta.dirname, '..')) {
   const require = createRequire(join(consumer, 'package.json'));
   const load = spec => import(pathToFileURL(require.resolve(spec)).href);
-  const { run } = await load('@rayfin-pulse/cli/runner');
+  const { run, capture, performStep } = await load('@rayfin-pulse/cli/runner');
   const { openResults } = await load('@rayfin-pulse/cli/server');
   const { startFixture } = await load('@rayfin-pulse/cli/fixture');
-  const { compare, validateResult, summarize } = await load('@rayfin-pulse/sdk/schema');
+  const { compare, validateResult, summarize, fitResult, serializeResult, MAX_RESULT_BYTES } = await load('@rayfin-pulse/sdk/schema');
   const playwright = await load('playwright-core');
   const { chromium } = playwright.default ?? playwright;
   const { createPulse, createRum } = await load('@rayfin-pulse/sdk');
   const packageDir = dirname(require.resolve('@rayfin-pulse/cli/runner'));
+  const { scenario } = await import(pathToFileURL(join(packageDir, 'scenario.mjs')).href);
   const workspace = consumer === resolve(import.meta.dirname, '..');
   const binDir = join(consumer, 'node_modules', '.bin');
   const dir = await mkdtemp(join(tmpdir(), 'pulse-acceptance-'));
@@ -99,6 +100,8 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
     check(primed.samples[0].status === 'complete' && primed.samples[0].steps.length === 2, 'primed select/type');
     const etag = await runOne({ url: fixture.url + '/etag', profile: 'primed' });
     check(etag.status === 'complete' && etag.documentCache === 'revalidated' && fixture.stats.revalidated >= 1, 'primed 304 revalidation is a final document');
+    const tabs0 = await run({ ...config, runs: 1, label: 'tabs', url: fixture.url + '/tabs', visualPool: ['summary', 'trend', 'detail'],
+      steps: [{ id: 'tab', action: 'click', selector: '#tab', requiredVisuals: ['detail'] }] });
     const tabs = await runOne({ url: fixture.url + '/tabs', visualPool: ['summary', 'trend', 'detail'],
       steps: [{ id: 'tab', action: 'click', selector: '#tab', requiredVisuals: ['detail'] }] });
     check(tabs.status === 'complete' && tabs.steps[0].durationMs > 0, 'registered pool measures a visual absent at load');
@@ -106,6 +109,40 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
     check((await runOne({ url: fixture.url + '/hidden-frame' })).status === 'complete', 'hidden/zero-size frames are not the auth gate');
     const late = await runOne({ url: fixture.url + '/late-lcp', steps: [], timeoutMs: 2500 });
     check(late.status === 'complete' && late.metrics.lcpMs <= late.lcp.cutoffMs && late.metrics.lcpMs < 800, 'late LCP candidate after cutoff excluded');
+    // Frames: a visible child 401/403 is a gate with no URL or marker; hidden or recovered children are not.
+    for (const [path, status, reason] of [['/frame-denied', 'auth-required', 'auth-gate'], ['/frame-late-denied', 'auth-required', 'auth-gate'],
+      ['/frame-denied-hidden', 'complete', 'ready'], ['/frame-recover', 'complete', 'ready']]) {
+      const s = await runOne({ url: fixture.url + path });
+      check(s.status === status && s.reason === reason, `frame ${path}: ${s.status}/${s.reason}`);
+      if (status !== 'complete') check(!s.spans.length && Object.values(s.metrics).every(n => n === null), `frame ${path} scrubbed`);
+    }
+    // Load metrics are frozen at the cutoff: first paint during a later step is not a load FCP.
+    const lateFcp = await runOne({ url: fixture.url + '/late-fcp', timeoutMs: 1500 });
+    check(lateFcp.status === 'complete' && lateFcp.metrics.fcpMs === null && lateFcp.metrics.lcpMs === null &&
+      lateFcp.metrics.reportReadyMs !== null, 'late FCP during a step is not admitted to load metrics');
+    // A window that cannot close before the deadline gives a valid partial sample.
+    const near = await runOne({ url: fixture.url + '/late-paint', requiredVisuals: [], steps: [], targetId: null, timeoutMs: 1000, settleMs: 900 });
+    check(near.status === 'incomplete' && near.reason === 'deadline' && near.metrics.lcpMs === null &&
+      near.lcp.observedUntilMs <= 1000, 'near-deadline window yields partial sample');
+    // Bench: a shell paint followed by a large visual stays inside the default bounded window, labelled window-limited.
+    const { settleMs: _settle, ...benchDefaults } = config;
+    const shell = (await run({ ...benchDefaults, runs: 1, url: fixture.url + '/late-lcp', requiredVisuals: [], steps: [], targetId: null, timeoutMs: 6000 })).samples[0];
+    check(shell.status === 'not-instrumented' && shell.lcp.state === 'window-limited' && shell.lcp.windowMs === 3000 &&
+      shell.metrics.lcpMs >= 900, 'bench LCP includes late large visual within the bounded window');
+    // Non-secure plain-HTTP development host still gets a per-document nonce.
+    {
+      const insecure = await chromium.launch({ headless: true, args: ['--host-resolver-rules=MAP pulse.test 127.0.0.1'],
+        ...(browserChannel === 'chromium' ? {} : { channel: browserChannel }) });
+      try {
+        const ctx = await insecure.newContext();
+        const port = new URL(fixture.url).port;
+        const s = await capture(ctx, scenario({ ...config, url: `http://pulse.test:${port}/`, runs: 1 }));
+        check(s.status === 'complete' && s.reason === 'ready', `non-secure HTTP host captures: ${s.status}/${s.reason}`);
+        const probe = await ctx.newPage(); await probe.goto(`http://pulse.test:${port}/browser`);
+        check(await probe.evaluate(() => isSecureContext) === false, 'fixture host is a non-secure context');
+        await ctx.close();
+      } finally { await insecure.close(); }
+    }
 
     // Fail-closed matrix.
     const short = { timeoutMs: 900 };
@@ -125,8 +162,20 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
       ['swallowed', { steps: [{ id: 'sw', action: 'click', selector: '#swallow', requiredVisuals: ['summary'] }] }, 'failed', 'action-not-observed'],
       ['incomplete', { url: fixture.url + '/incomplete', ...short }, 'incomplete', 'deadline'],
       ['stale', { url: fixture.url + '/stale', ...short }, 'incomplete', 'step-deadline'],
-      ['reset', { url: fixture.url + '/reset', ...short }, 'incomplete', 'step-deadline'],
-      ['unrelated', { url: fixture.url + '/unrelated', timeoutMs: 1500 }, 'incomplete', 'step-deadline']
+      ['reset', { url: fixture.url + '/reset', ...short }, 'failed', 'invalid-instrumentation'],
+      ['reset-load', { url: fixture.url + '/reset-load', settleMs: 700 }, 'failed', 'invalid-instrumentation'],
+      ['fail-late', { url: fixture.url + '/fail-late', settleMs: 700 }, 'failed', 'visual-failed'],
+      ['unrelated', { url: fixture.url + '/unrelated', timeoutMs: 1500 }, 'incomplete', 'step-deadline'],
+      ['unrelated-select', { url: fixture.url + '/unrelated-input', timeoutMs: 1600, steps: [
+        { id: 'choice', action: 'select', selector: '#choice', value: 'b', requiredVisuals: ['summary', 'trend'] }] }, 'incomplete', 'step-deadline'],
+      ['unrelated-type', { url: fixture.url + '/unrelated-input', timeoutMs: 1600, steps: [
+        { id: 'entry', action: 'type', selector: '#entry', value: 'synthetic', requiredVisuals: ['summary', 'trend'] }] }, 'incomplete', 'step-deadline'],
+      ['locked-select', { url: fixture.url + '/locked', steps: [
+        { id: 'choice', action: 'select', selector: '#choice', value: 'b', requiredVisuals: ['summary'], timeoutMs: 500 }] }, 'failed', 'action-failed'],
+      ['locked-type', { url: fixture.url + '/locked', steps: [
+        { id: 'entry', action: 'type', selector: '#entry', value: 'x', requiredVisuals: ['summary'], timeoutMs: 500 }] }, 'failed', 'action-failed'],
+      ['noop-select', { steps: [{ id: 'choice', action: 'select', selector: '#choice', value: 'a', requiredVisuals: ['summary'] }] }, 'failed', 'action-no-op'],
+      ['noop-type', { steps: [{ id: 'entry', action: 'type', selector: '#entry', value: '', requiredVisuals: ['summary'] }] }, 'failed', 'action-no-op']
     ]) {
       const s = await runOne(extra);
       check(s.status === status && s.reason === reason, `fail closed ${name}: ${s.status}/${s.reason}`);
@@ -139,7 +188,7 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
 
     // Browser-only LCP is anchored at FCP so delayed paint does not consume the window.
     const latePaint = await runOne({ url: fixture.url + '/late-paint', requiredVisuals: [], steps: [], targetId: null });
-    check(latePaint.status === 'not-instrumented' && latePaint.lcp.anchor === 'fcp' && latePaint.lcp.state === 'settled' &&
+    check(latePaint.status === 'not-instrumented' && latePaint.lcp.anchor === 'fcp' && latePaint.lcp.state === 'window-limited' &&
       latePaint.metrics.fcpMs >= 300, 'browser-only LCP anchored at FCP after delayed paint');
     const noPaint = await runOne({ url: fixture.url + '/no-paint', requiredVisuals: [], steps: [], targetId: null, timeoutMs: 600 });
     check(noPaint.status === 'incomplete' && noPaint.reason === 'no-paint' && noPaint.metrics.lcpMs === null, 'no-paint is incomplete');
@@ -190,6 +239,27 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
     const cohort = structuredClone(cold); cohort.label = 'cohort'; cohort.conditions.requiredVisuals = ['summary'];
     check(compare([cold, cohort])[0].metrics.reportReadyMs.reason === 'incompatible-conditions', 'incompatible cohort');
     check(compare([bench, bench])[0].blocker === 'unidentified-target', 'bench default target blocks deltas');
+    const tabsFile = join(dir, 'tabs.json'); await writeFile(tabsFile, JSON.stringify({ ...tabs0, label: 'tabs' }));
+    const mismatch = (await alias('pulse', ['compare', base, tabsFile, '--format', 'markdown'])).stdout;
+    check(/step:filter \| [\d.]+ \| n\/a \| n\/a \| \d+ \/ missing \| missing-in-candidate/.test(mismatch) &&
+      /step:tab \| n\/a \| [\d.]+ \| n\/a \| missing \/ 1 \| missing-in-baseline/.test(mismatch), 'mismatched steps: ordered union, missing sides explicit');
+    // Byte budget: a large valid suite is fitted, written and read by every reader.
+    const big = structuredClone(cold); big.label = 'large'; big.conditions.runs = 30; big.conditions.spanBudget = 5000;
+    big.samples = Array.from({ length: 30 }, () => {
+      const s = structuredClone(cold.samples[0]);
+      for (let i = s.spans.length; i < 5000; i++) s.spans.push({ source: 'app', id: 'summary', phase: 'query-wait', stepId: null, startMs: i % 50, endMs: i % 50 + 1 });
+      return s;
+    });
+    check(Buffer.byteLength(serializeResult(big)) > MAX_RESULT_BYTES, 'large suite exceeds budget unfitted');
+    const fitted = fitResult(big), bigFile = join(dir, 'large.json');
+    const fittedBytes = Buffer.byteLength(serializeResult(fitted));
+    check(fittedBytes <= MAX_RESULT_BYTES && fittedBytes > MAX_RESULT_BYTES - 64 * 1024 &&
+      fitted.samples.every(s => s.spans.some(x => x.phase === 'interaction') && s.spans.length + s.truncatedSpans === 5000 + cold.samples[0].truncatedSpans),
+      'fit keeps interactions, near the boundary, with truthful truncation counts');
+    await writeFile(bigFile, serializeResult(fitted));
+    check(JSON.parse((await alias('pulse', ['compare', base, bigFile, '--format', 'json'])).stdout)[0].candidate === 'large', 'CLI reads fitted large suite');
+    const unfitted = join(dir, 'unfitted.json'); await writeFile(unfitted, serializeResult(big));
+    await assert.rejects(alias('pulse', ['compare', base, unfitted]), e => e.code === 1 && e.stderr.includes('file-too-large'));
 
     let uploads = 0;
     const passive = createPulse({ reportId: 'report', visualIds: ['summary'] });
@@ -201,7 +271,24 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
 
     // Local dashboard (open) parity.
     browser = await chromium.launch({ headless: true, ...(browserChannel === 'chromium' ? {} : { channel: browserChannel }) });
-    dashboard = await openResults([cold, partial, cohort]);
+    // Direct dispatch attribution: select is runner-dispatched, type is Playwright's trusted input; pre-dispatch app events never arm.
+    {
+      const ctx = await browser.newContext(), p = await ctx.newPage();
+      await p.goto(fixture.url + '/unrelated-input');
+      await p.waitForFunction(() => window.__fixtureLog.length >= 3);
+      const sel = await performStep(p, { id: 'choice', action: 'select', selector: '#choice', value: 'b', requiredVisuals: ['summary'] }, 1, Date.now() + 3000);
+      const typ = await performStep(p, { id: 'entry', action: 'type', selector: '#entry', value: 'synthetic', requiredVisuals: ['summary'] }, 2, Date.now() + 3000);
+      const log = await p.evaluate(() => window.__fixtureLog);
+      const pre = log.filter(e => !e.trusted && e.at < 1000);
+      const selDispatch = log.filter(e => e.id === 'choice' && e.at >= 1000);
+      const typDispatch = log.filter(e => e.id === 'entry' && e.at >= 1000);
+      check(pre.some(e => e.id === 'choice' && e.value === 'b') && pre.some(e => e.id === 'entry' && e.value === 'synthetic'), 'pre-dispatch app events carried the requested values');
+      check(sel.generation === 2 && typ.generation === 3 && sel.startMs >= 1000 && typ.startMs >= sel.startMs, 'arming happened at the runner dispatch, not before');
+      check(selDispatch.map(e => `${e.type}:${e.trusted}:${e.value}`).join() === 'input:false:b,change:false:b', 'select: runner-owned input+change dispatch');
+      check(typDispatch.length >= 1 && typDispatch.every(e => e.type === 'input' && e.trusted) && typDispatch.at(-1).value === 'synthetic', 'type: trusted input dispatch');
+      await ctx.close();
+    }
+    dashboard = await openResults([cold, partial, cohort, { ...tabs0, label: 'tabs' }]);
     let context = await browser.newContext();
     let page = await context.newPage(); const requests = [], errors = [];
     page.on('request', r => requests.push({ url: r.url(), method: r.method() }));
@@ -219,6 +306,9 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
     await page.locator('select').first().selectOption('2');
     text = await page.locator('#content').innerText();
     check(text.includes('deltas are withheld') && !/\d+ points/.test(text) && !/Delta \d/.test(text), 'blocked comparison shows no completion/timing deltas');
+    await page.locator('select').first().selectOption('3');
+    text = await page.locator('#content').innerText();
+    check(text.includes('filter') && text.includes('tab') && /missing|not in this run/.test(text), 'viewer: mismatched steps render with missing sides');
     await page.locator('select').first().selectOption('1');
     await context.setOffline(true);
     await page.locator('#trace').click();
@@ -238,6 +328,9 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
       labels.some(l => l.startsWith('runner /')), 'Gantt lanes segregated by source');
     await page.locator('#files').setInputFiles({ name: 'invalid.json', mimeType: 'application/json', buffer: Buffer.from('{"schema":"alpha"}') });
     await page.waitForFunction(() => document.querySelector('#error').textContent.includes('Invalid'));
+    await page.locator('#files').setInputFiles({ name: 'large.json', mimeType: 'application/json', buffer: Buffer.from(serializeResult(fitted)) });
+    await page.waitForFunction(() => document.querySelector('#content').textContent.includes('large'), null, { timeout: 30000 });
+    check(!(await page.locator('#error').innerText()).trim(), 'viewer imports fitted large suite');
     check(requests.every(r => r.method === 'GET' && new URL(r.url).origin === dashboard.url), 'open: zero upload or external requests');
     check(errors.length === 0, 'open dashboard has no runtime errors');
     await context.close();
@@ -276,7 +369,9 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
     return { status: 'passed', checks, browser: browser.version(), channel: browserChannel, platform: process.platform,
       cases: ['cold', 'primed', 'etag-304', 'click-select-type', 'pool-tab', 'delayed', 'hidden-frame', 'late-lcp',
         'auth', 'late-visible-gate', 'replacement-document', 'primer-failed', 'action-missing/ambiguous/not-observed',
-        'unrelated-pre-dispatch', 'stale', 'browser-only-fcp-anchor', 'no-paint', 'bin-aliases', 'launch-failure-recovery',
+        'unrelated-pre-dispatch', 'unrelated-select/type-same-control', 'locked/no-op-actions', 'direct-dispatch-attribution',
+        'frame-visible-denied', 'frame-hidden-denied', 'frame-recover', 'frame-late-denied', 'late-fcp-frozen', 'near-deadline',
+        'shell-then-large-visual', 'non-secure-http', 'reset-load', 'fail-late', 'mismatched-steps', 'large-suite-budget', 'stale', 'browser-only-fcp-anchor', 'no-paint', 'bin-aliases', 'launch-failure-recovery',
         'multi-file-compare', 'open-dashboard', 'nested-static', 'no-local-upload', 'mock-rum'] };
   } finally {
     await browser?.close();

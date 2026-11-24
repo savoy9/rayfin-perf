@@ -9,8 +9,10 @@ export function scenario(input) {
     'steps', 'auth', 'browserChannel'];
   invariant(input && typeof input === 'object' && Object.keys(input).every(k => allowed.includes(k)), 'invalid-scenario-fields');
   const c = { targetId: null, appId: 'app', environment: 'test', label: 'baseline', profile: 'cold', runs: 5,
-    viewport: { width: 1280, height: 720 }, timeoutMs: 10000, settleMs: 500, spanBudget: DEFAULT_SPAN_BUDGET,
+    viewport: { width: 1280, height: 720 }, timeoutMs: 10000, spanBudget: DEFAULT_SPAN_BUDGET,
     reportId: 'report', requiredVisuals: [], steps: [], auth: [], browserChannel: defaultChannel(), ...input };
+  // Browser-only runs observe a bounded window after FCP (default 3 s); instrumented runs settle 500 ms after readiness.
+  c.settleMs ??= c.requiredVisuals?.length ? 500 : 3000;
   let url, expected;
   try { url = new URL(c.url); expected = new URL(c.expectedUrl ?? c.url); }
   catch { throw new Error('invalid-target'); }

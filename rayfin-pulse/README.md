@@ -46,7 +46,12 @@ pulse open baseline.pulse.json candidate.pulse.json
 `bench` is deliberately **browser-only**, including on instrumented pages: it
 does not guess your report identity or visual cohort. `reportReadyMs` remains
 null, status is `not-instrumented`, and completion is not claimed. Use `run` to
-declare the report and cohort. Supported channels: `msedge`, `chrome`, `chromium`
+declare the report and cohort. Bench LCP is **window-limited**: the largest
+candidate observed within a bounded browser-clock window after FCP (default
+3000 ms, tune with `--window-ms`; the run deadline must exceed FCP + window).
+A shell paint followed by a quiet gap does not end the window early, but a
+visual rendering after the window is not seen; window-limited LCP is labelled as
+such in CLI, JSON and dashboard and is never presented as settled. Supported channels: `msedge`, `chrome`, `chromium`
 (default Playwright-managed Chromium). No browser is silently downloaded.
 
 Outputs are checked **before launching a browser**: existing files, missing
@@ -101,16 +106,28 @@ storage is bounded by `maxSpans`; excess spans are dropped and reported as
 client is used as-is and a throwing RUM client only increments `rumErrors`.
 
 For each declared interaction the runner arms `beginInteraction(step.id,
-step.requiredVisuals)` inside the page **at input dispatch** (trusted
-`pointerdown` for click; `input` for select/type), not while Playwright waits
-for actionability, so unrelated refreshes before dispatch cannot satisfy the
-step. A step's cohort may name pool visuals absent at load (for example a tab). The app event handler captures
+step.requiredVisuals)` bound to the input Pulse itself dispatches, never while
+Playwright waits for actionability: `click` arms on the first trusted
+`pointerdown` from Playwright's click on the resolved element; `type` waits until
+the control is editable and arms on the first trusted `input` from Playwright's
+`fill`; `select` is **runner-owned**: once the single-select control is visible
+and enabled and the requested option exists and is enabled, one in-page call arms
+the SDK, selects the option and dispatches `input` then `change` (bubbling,
+**untrusted** events with ordinary DOM semantics). App-generated or earlier events
+on the same control, even with the requested value, never arm a step. A
+requested value equal to the current value is `action-no-op` (failed); a
+control that never becomes actionable is `action-failed`. Work completing after
+a valid dispatch is attributed to the step's generation but is **not provably
+caused** by the input. A step's cohort may name pool visuals absent at load (for example a tab). The app event handler captures
 `pulse.scope` once before starting its new async work, then uses that token for
 **all** callbacks and calls `visualLayoutReady(scope)` for the generation.
 Never read the latest scope inside a delayed completion callback: that would
 misattribute stale work. There is intentionally no compatibility fallback for
-tokenless hooks. SDK initialization/reset or missing generations during a step
-cannot satisfy readiness.
+tokenless hooks. SDK initialization/reset, a foreign scope or a missing snapshot
+after arming fails the sample (`invalid-instrumentation`). Final acceptance of
+the load and each step re-reads the full SDK state (report, scope, generation,
+cohort, visual failure and identical ready/start/layout timestamps) without
+extending the observation window.
 
 ```json
 {
@@ -138,7 +155,7 @@ cannot satisfy readiness.
 }
 ```
 
-`select` uses `value` with `selectOption`; `type` uses `value` with `fill` (one
+`select` and `type` use `value` (see attribution above; `type` is one `fill`
 input event, not character-by-character typing). Each step must declare a
 nonempty subset of `visualPool` (default: `requiredVisuals`). Optional
 `targetId` is a reviewed safe code naming the target; it is never derived from
@@ -146,8 +163,8 @@ the URL, and comparisons of unidentified targets withhold deltas. `spanBudget`
 (default 2000, at least 8 + steps, max 5000) is shared by browser, app and
 interaction spans; lower-priority spans are dropped and counted in
 `truncatedSpans`. Missing, ambiguous or failed actions are `failed` with
-`action-target-missing`, `action-target-ambiguous`, `action-failed`, or
-`action-not-observed` (dispatch produced no new generation) and are distinct from
+`action-target-missing`, `action-target-ambiguous`, `action-failed`, `action-no-op`,
+or `action-not-observed` (dispatch produced no new generation) and are distinct from
 slow readiness (`step-deadline`). Step deadlines bound the whole attempt
 including locator resolution. Up to 20 steps / 100 visuals /
 30 samples; a sample's page and context are always closed. Cold means a fresh
@@ -170,7 +187,13 @@ errors fail rather than accepting a ready sample. Each capture is bound to the
 verified main-frame document; a replaced document fails with `wrong-document`.
 A visible gate that appears at any time during the sample is latched and
 re-checked before acceptance; hidden or background frames are not treated as the
-main auth gate. Auth/failed samples carry no timings or spans. Authentication setup and
+main auth gate. A visible child frame whose current document answered HTTP
+401/403 is a gate even without a recognisable URL or marker; frame status is
+tracked per current document and reset on navigation, so hidden, detached or
+recovered frames do not latch it. A still-attached frame whose visibility or
+content cannot be inspected is not treated as absence: the sample fails with
+`frame-uninspectable` and no timings. The per-document nonce uses
+`crypto.getRandomValues`, so plain-HTTP (non-secure) development hosts work. Auth/failed samples carry no timings or spans. Authentication setup and
 account renewal remain human-owned; no delegated-auth qualification is claimed.
 
 ## Data and comparison semantics
@@ -195,9 +218,15 @@ substituted with LCP and LCP never marks a sample ready. LCP uses a browser-cloc
 anchor: FCP for browser-only and report-ready for instrumented runs. Its cutoff
 is `anchorMs + settleMs`; all candidate entries are retained and those after
 the cutoff are excluded, so a slow poll or delayed render cannot extend the
-window. `settled` requires observation through the cutoff; no FCP is
-`no-paint`/`paint-unsupported` (incomplete). LCP observation stops before
-declared input; it is not navigation-lifetime LCP.
+window. Instrumented samples are `settled`; browser-only samples are
+`window-limited` (and compare only with window-limited suites of the same
+window). TTFB, FCP, LCP and navigation spans are **frozen** at the cutoff (or at
+the last observation for a deadline sample); later checks and step polls never
+overwrite them, so a first paint during a step leaves load `fcpMs` null. A
+window that cannot close before `timeoutMs` yields a valid `incomplete`
+`deadline` sample. No FCP is `no-paint`/`paint-unsupported` (incomplete). LCP
+observation stops before declared input; it is not navigation-lifetime LCP.
+Beta.3 rejects beta.2 browser-only files labelled `settled` (prerelease break).
 
 Statuses map one-to-one from reasons (`complete`, `not-instrumented`,
 `incomplete`, `auth-required`, `failed`); contradictory status/reason/timing/span
@@ -205,7 +234,16 @@ combinations are rejected while honest incomplete samples remain valid.
 Summaries report `captureRate` (any timing captured, including browser-only)
 separately from `readyRate` (report-ready), plus status and reason counts and
 per-step p50/p95 with coverage. Cohorts are canonicalized (sorted); steps keep
-order. Comparison is blocked (`unidentified-target`, `incompatible-conditions`)
+order. Step comparison uses the ordered union (baseline steps, then
+candidate-only steps); a missing side is explicit (`missing-in-baseline` /
+`missing-in-candidate`) and its delta withheld, in CLI and dashboard.
+
+Every result file has one 10 MiB byte budget (`MAX_RESULT_BYTES`) shared by the
+runner, `compare`, `open` and browser import. A result exceeding it is fitted
+before writing: interaction spans are kept and optional spans are dropped from
+the end of each sample under one per-sample cap, with `truncatedSpans` counting
+every dropped span; if even no optional spans fit, the run fails
+(`result-too-large`) rather than writing an unopenable file. Comparison is blocked (`unidentified-target`, `incompatible-conditions`)
 for unidentified targets or different browser channel/version, step
 action/deadline or cohorts; blocked comparisons show no completion or timing
 deltas.

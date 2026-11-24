@@ -1,5 +1,5 @@
 import playwright from 'playwright-core';
-import { validateResult, invariant, reasonStatus } from '@rayfin-pulse/sdk/schema';
+import { validateResult, invariant, reasonStatus, fitResult } from '@rayfin-pulse/sdk/schema';
 import { scenario, conditions } from './scenario.mjs';
 
 const { chromium } = playwright;
@@ -12,7 +12,8 @@ function observe(auth) {
     lcp: types.includes('largest-contentful-paint'), longtask: types.includes('longtask'),
     loaf: types.includes('long-animation-frame')
   };
-  const docId = crypto.randomUUID();
+  // getRandomValues (unlike randomUUID) is available in non-secure plain-HTTP documents too.
+  const docId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
   const lcp = [], tasks = [];
   let droppedTasks = 0, seenAuth = false;
   const selectors = ['[data-rayfin-auth]', ...auth.flatMap(r => r.selector ? [r.selector] : [])];
@@ -85,35 +86,53 @@ const authUrl = (value, rules) => {
   });
 };
 // Sub-frames only count as the auth gate while every owning frame element is visibly rendered.
-async function frameVisible(frame) {
+// 'unknown' means visibility could not be inspected on a still-attached frame.
+async function frameVisibility(frame) {
   for (let f = frame; f.parentFrame(); f = f.parentFrame()) {
-    const owner = await f.frameElement().catch(() => null);
-    if (!owner) return false;
+    if (f.isDetached()) return 'hidden';
+    let owner;
+    try { owner = await f.frameElement(); } catch { return f.isDetached() ? 'hidden' : 'unknown'; }
     try {
       const shown = await owner.evaluate(e => {
         const r = e.getBoundingClientRect();
         return e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && r.width >= 2 && r.height >= 2;
-      }).catch(() => false);
-      if (!shown) return false;
-    } finally { await owner.dispose(); }
+      });
+      if (!shown) return 'hidden';
+    } catch { return f.isDetached() ? 'hidden' : 'unknown'; }
+    finally { await owner.dispose().catch(() => {}); }
   }
-  return true;
+  return 'visible';
 }
-async function frameGate(page, c) {
+async function inspectFrame(frame, c, statuses) {
+  if (frame.isDetached()) return 'clear';
+  const visibility = await frameVisibility(frame);
+  if (visibility !== 'visible') return visibility === 'hidden' ? 'clear' : 'unknown';
+  // A visible child document answered 401/403 is a gate even without a recognisable URL or marker.
+  if ([401, 403].includes(statuses.get(frame)) || authUrl(frame.url(), c.auth)) return 'gate';
+  try {
+    return await frame.evaluate(() => window.__pulseBrowser?.().authSeen ?? false) ? 'gate' : 'clear';
+  } catch { return frame.isDetached() ? 'clear' : 'unknown'; }
+}
+// statuses maps each frame to the HTTP status of its current document (reset on each navigation).
+// An inspection failure on a still-attached frame is never treated as confirmed absence.
+export async function frameGate(page, c, statuses = new Map()) {
   for (const frame of page.frames()) {
-    if (frame === page.mainFrame() || !await frameVisible(frame)) continue;
-    if (authUrl(frame.url(), c.auth)) return true;
-    if (await frame.evaluate(() => window.__pulseBrowser?.().authSeen ?? false).catch(() => false)) return true;
+    if (frame === page.mainFrame()) continue;
+    let result = await inspectFrame(frame, c, statuses);
+    if (result === 'unknown') { await pause(50); result = await inspectFrame(frame, c, statuses); }
+    if (result === 'gate') return true;
+    if (result === 'unknown') throw new Outcome('frame-uninspectable');
   }
   return false;
 }
+// Once a token is armed, any other scope (reset, foreign interaction) is invalid instrumentation.
 function appState(snapshot, c, stepId, generation, required) {
-  if (!snapshot) return { ready: false };
+  if (!snapshot) return stepId === null ? { ready: false } : { error: 'invalid-instrumentation' };
   if (snapshot.reportId !== c.reportId) return { error: 'wrong-report' };
   if (!Number.isInteger(snapshot.generation) || !Array.isArray(snapshot.requiredVisuals) ||
     !Array.isArray(snapshot.visualIds) || !snapshot.visuals || !Array.isArray(snapshot.spans) ||
     !c.visualPool.every(id => snapshot.visualIds.includes(id))) return { error: 'invalid-instrumentation' };
-  if (snapshot.stepId !== stepId || snapshot.generation !== generation) return { ready: false };
+  if (snapshot.stepId !== stepId || snapshot.generation !== generation) return { error: 'invalid-instrumentation' };
   if (JSON.stringify([...snapshot.requiredVisuals].sort()) !== JSON.stringify([...required].sort())) {
     return { error: 'invalid-instrumentation' };
   }
@@ -137,27 +156,40 @@ function scrub(sample, c, reason) {
   return { ...clean, status: reasonStatus[reason], reason, support: sample.support,
     steps: sample.steps.map(s => ({ id: s.id, status: 'incomplete', durationMs: null })) };
 }
+// Load metrics are frozen on the browser clock at a limit; later reads never overwrite them.
+const freeze = (b, limit) => ({
+  ttfbMs: b.ttfbMs !== null && b.ttfbMs <= limit ? b.ttfbMs : null,
+  fcpMs: b.fcpMs !== null && b.fcpMs <= limit ? b.fcpMs : null,
+  lcp: b.lcp.filter(t => t <= limit),
+  navSpans: b.navSpans.filter(s => s.endMs <= limit)
+});
 export async function capture(context, c) {
   const page = await context.newPage();
   const sample = emptySample(c);
   let blocked = false, finalNavigations = 0, httpError = false, cache = 'unknown', docId = null, last = null;
+  const frameStatus = new Map();
   page.on('request', request => {
-    if (request.isNavigationRequest() && request.frame() === page.mainFrame() && authUrl(request.url(), c.auth)) blocked = true;
+    if (!request.isNavigationRequest()) return;
+    if (request.frame() !== page.mainFrame()) { frameStatus.delete(request.frame()); return; }
+    if (authUrl(request.url(), c.auth)) blocked = true;
   });
+  page.on('framedetached', frame => frameStatus.delete(frame));
   page.on('response', response => {
     const r = response.request(), status = response.status();
-    if (!r.isNavigationRequest() || r.frame() !== page.mainFrame()) return;
+    if (!r.isNavigationRequest()) return;
+    const redirect = [301, 302, 303, 307, 308].includes(status);
+    if (r.frame() !== page.mainFrame()) { if (!redirect) frameStatus.set(r.frame(), status); return; }
     if ([401, 403].includes(status) || authUrl(r.url(), c.auth)) blocked = true;
-    if ([301, 302, 303, 307, 308].includes(status)) return;
+    if (redirect) return;
     // 304 is a revalidated final document, not a redirect hop.
     finalNavigations++;
     cache = status === 304 ? 'revalidated' : 'network';
     httpError ||= status >= 400;
   });
-  // Every read is tied to the first verified document and current gate state.
+  // Every read is tied to the first verified document and current gate state. It never writes metrics.
   async function verify() {
     if (blocked) throw new Outcome('auth-gate');
-    if (authUrl(page.url(), c.auth) || await frameGate(page, c)) throw new Outcome('auth-gate');
+    if (authUrl(page.url(), c.auth) || await frameGate(page, c, frameStatus)) throw new Outcome('auth-gate');
     if (page.url() !== c.expectedUrl || finalNavigations !== 1) throw new Outcome('wrong-document');
     if (httpError) throw new Outcome('http-error');
     let state;
@@ -175,20 +207,39 @@ export async function capture(context, c) {
     if (blocked || state.browser.authSeen) throw new Outcome('auth-gate');
     last = state.browser;
     sample.support = last.support;
-    sample.metrics.ttfbMs = last.ttfbMs;
-    sample.metrics.fcpMs = last.fcpMs;
     if (cache !== 'revalidated') cache = last.cacheHint;
     return state;
   }
   const instrumented = c.requiredVisuals.length > 0;
-  let loadCutoff = null, layoutMs = null, generation = 1, sdkDropped = 0;
+  let loadLimit = null, layoutMs = null, generation = 1, sdkDropped = 0, navSpans = [];
   const appSpans = new Map(), stepWindows = [];
   const keepAppSpans = (snapshot, gen) => {
     appSpans.set(gen, snapshot.spans.filter(s => s.generation === gen));
     sdkDropped = Number.isInteger(snapshot.droppedSpans) && snapshot.droppedSpans >= 0 ? snapshot.droppedSpans : 0;
   };
-  const done = cutoff => finalize(sample, c, last, appSpans, layoutMs, stepWindows, cutoff, sdkDropped);
+  const done = () => finalize(sample, c, last, navSpans, appSpans, layoutMs, stepWindows, loadLimit, sdkDropped);
   const recheckBy = limit => Math.max(limit, Date.now() + 250);
+  // Record a partial (deadline) load sample frozen at the last observation, never past timeoutMs.
+  const partial = (anchor, anchorMs) => {
+    const observedUntilMs = Math.min(last.now, c.timeoutMs);
+    const f = freeze(last, observedUntilMs);
+    const keep = anchor !== null && anchorMs <= observedUntilMs && (anchor !== 'fcp' || f.fcpMs !== null);
+    sample.metrics = { ttfbMs: f.ttfbMs, fcpMs: f.fcpMs, lcpMs: null, reportReadyMs: null };
+    sample.lcp = { state: last.support.lcp ? 'deadline' : 'unsupported', anchor: keep ? anchor : null,
+      anchorMs: keep ? anchorMs : null, cutoffMs: keep ? anchorMs + c.settleMs : null, observedUntilMs, windowMs: c.settleMs };
+    navSpans = f.navSpans; loadLimit = observedUntilMs;
+    sample.documentCache = cache;
+    sample.reason = !instrumented && last.support.paint && f.fcpMs === null ? 'no-paint' : 'deadline';
+  };
+  // Instrumented report readiness must stay identical (same scope, timestamps, visuals) until accepted.
+  let ready = null;
+  const stableLoad = app => {
+    const a = appState(app, c, null, 1, c.requiredVisuals);
+    if (a.error) throw new Outcome(a.error);
+    if (!a.ready || a.readyMs !== ready.readyMs || app.startMs !== ready.startMs || app.layoutMs !== ready.layoutMs) {
+      throw new Outcome('invalid-instrumentation');
+    }
+  };
   try {
     await page.addInitScript(observe, c.auth);
     const started = Date.now(), deadline = started + c.timeoutMs;
@@ -199,38 +250,44 @@ export async function capture(context, c) {
       const state = await beforeDeadline(verify(), deadline);
       const b = state.browser;
       if (instrumented) {
-        const app = appState(state.app, c, null, 1, c.requiredVisuals);
-        if (app.error) throw new Outcome(app.error);
-        if (app.ready) {
-          anchor = 'report-ready'; anchorMs = app.readyMs; layoutMs = state.app.layoutMs;
-          keepAppSpans(state.app, 1);
+        if (ready) stableLoad(state.app);
+        else {
+          const app = appState(state.app, c, null, 1, c.requiredVisuals);
+          if (app.error) throw new Outcome(app.error);
+          if (app.ready) {
+            ready = { readyMs: app.readyMs, startMs: state.app.startMs, layoutMs: state.app.layoutMs };
+            anchor = 'report-ready'; anchorMs = app.readyMs; layoutMs = state.app.layoutMs;
+            keepAppSpans(state.app, 1);
+          }
         }
       } else if (!b.support.paint) {
         throw new Outcome('paint-unsupported');
-      } else if (b.fcpMs !== null) { anchor = 'fcp'; anchorMs = b.fcpMs; }
-      // The LCP window is measured on the browser clock from its anchor, so a slow
-      // DOMContentLoaded or render cannot consume it in wall time.
+      } else if (anchor === null && b.fcpMs !== null) { anchor = 'fcp'; anchorMs = b.fcpMs; }
+      // A window that cannot close before the deadline yields an honest partial sample now.
+      if (anchor !== null && anchorMs + c.settleMs > c.timeoutMs) break;
+      // The window is measured on the browser clock from its anchor, so slow DOM work cannot consume it.
       if (anchor !== null && b.now >= anchorMs + c.settleMs) { settled = true; break; }
       await pause(20);
     }
-    if (settled) await beforeDeadline(verify(), recheckBy(deadline));
-    const cutoffMs = anchor === null ? null : anchorMs + c.settleMs;
-    sample.lcp = { state: !last?.support.lcp ? 'unsupported' : settled ? 'settled' : 'deadline', anchor, anchorMs,
-      cutoffMs, observedUntilMs: last ? Math.min(last.now, c.timeoutMs) : null, windowMs: c.settleMs };
-    if (!last) sample.lcp = emptySample(c).lcp;
-    sample.documentCache = cache;
-    if (settled && last.support.lcp) {
-      const eligible = last.lcp.filter(t => t <= cutoffMs);
-      sample.metrics.lcpMs = eligible.length ? eligible.at(-1) : null;
-    }
-    loadCutoff = cutoffMs;
     if (!settled) {
-      sample.reason = !instrumented && last?.support.paint && last.fcpMs === null ? 'no-paint' : 'deadline';
-      return done(loadCutoff);
+      if (!last) return done();
+      partial(anchor, anchorMs);
+      return done();
     }
+    const cutoffMs = anchorMs + c.settleMs, observedUntilMs = Math.min(last.now, c.timeoutMs);
+    // Final acceptance re-checks gates, document and full SDK state without extending the window.
+    const recheck = await beforeDeadline(verify(), recheckBy(deadline));
+    if (instrumented) stableLoad(recheck.app);
+    const f = freeze(last, cutoffMs);
+    sample.metrics = { ttfbMs: f.ttfbMs, fcpMs: f.fcpMs,
+      lcpMs: last.support.lcp && f.lcp.length ? f.lcp.at(-1) : null, reportReadyMs: null };
+    sample.lcp = { state: !last.support.lcp ? 'unsupported' : instrumented ? 'settled' : 'window-limited',
+      anchor, anchorMs, cutoffMs, observedUntilMs, windowMs: c.settleMs };
+    navSpans = f.navSpans; loadLimit = cutoffMs;
+    sample.documentCache = cache;
     if (!instrumented) {
       sample.status = 'not-instrumented'; sample.reason = 'browser-only';
-      return done(loadCutoff);
+      return done();
     }
     sample.metrics.reportReadyMs = anchorMs;
     for (const step of c.steps) {
@@ -238,41 +295,47 @@ export async function capture(context, c) {
       sample.steps.push({ id: step.id, status: 'incomplete', durationMs: null });
       const outcome = await performStep(page, step, generation, stepDeadline);
       generation = outcome.generation;
-      let ready = null;
+      let stepReady = null;
+      const stepState = app => {
+        const a = appState(app, c, step.id, generation, step.requiredVisuals);
+        if (a.error) throw new Outcome(a.error);
+        if (app.startMs !== outcome.startMs) throw new Outcome('invalid-instrumentation');
+        return a;
+      };
       while (Date.now() < stepDeadline) {
         const state = await beforeDeadline(verify(), stepDeadline).catch(e => {
           if (e.reason === 'deadline') return null;
           throw e;
         });
         if (!state) break;
-        const app = appState(state.app, c, step.id, generation, step.requiredVisuals);
-        if (app.error) throw new Outcome(app.error);
+        const app = stepState(state.app);
         keepAppSpans(state.app, generation);
-        if (app.ready) { ready = { startMs: state.app.startMs, readyMs: app.readyMs }; break; }
+        if (app.ready) { stepReady = { startMs: state.app.startMs, readyMs: app.readyMs }; break; }
         await pause(20);
       }
-      if (ready) {
-        // Re-verify the document and gates before accepting the step.
+      if (stepReady) {
+        // Re-verify document, gates and the full step scope before accepting the step.
         const recheck = await beforeDeadline(verify(), recheckBy(stepDeadline));
-        if (recheck.app?.generation !== generation) throw new Outcome('invalid-instrumentation');
-        Object.assign(sample.steps.at(-1), { status: 'complete', durationMs: ready.readyMs - ready.startMs });
-        stepWindows.push({ id: step.id, startMs: ready.startMs, endMs: ready.readyMs });
+        const again = stepState(recheck.app);
+        if (!again.ready || again.readyMs !== stepReady.readyMs) throw new Outcome('invalid-instrumentation');
+        Object.assign(sample.steps.at(-1), { status: 'complete', durationMs: stepReady.readyMs - stepReady.startMs });
+        stepWindows.push({ id: step.id, startMs: stepReady.startMs, endMs: stepReady.readyMs });
       } else {
         sample.metrics.reportReadyMs = null;
         sample.reason = 'step-deadline';
         if (outcome.startMs !== null) stepWindows.push({ id: step.id, startMs: outcome.startMs, endMs: null });
-        return done(loadCutoff);
+        return done();
       }
     }
     sample.status = 'complete'; sample.reason = 'ready';
-    return done(loadCutoff);
+    return done();
   } catch (error) {
     let reason = error instanceof Outcome ? error.reason :
       error?.message === 'invalid-instrumentation' ? 'invalid-instrumentation' : 'navigation-error';
     // Reclassify any failure as auth if a gate is or was visible.
     if (blocked) reason = 'auth-gate';
     else if (reason !== 'auth-gate') {
-      const gated = await beforeDeadline((async () => authUrl(page.url(), c.auth) || await frameGate(page, c) ||
+      const gated = await beforeDeadline((async () => authUrl(page.url(), c.auth) || await frameGate(page, c, frameStatus) ||
         await page.mainFrame().evaluate(() => window.__pulseBrowser?.().authSeen ?? false))(), Date.now() + 500)
         .catch(() => false);
       if (gated) reason = 'auth-gate';
@@ -280,21 +343,29 @@ export async function capture(context, c) {
     if (reason === 'deadline') {
       if (sample.steps.length) {
         sample.metrics.reportReadyMs = null; sample.reason = 'step-deadline';
-        return done(loadCutoff);
+        return done();
       }
-      sample.lcp = last ? { state: last.support.lcp ? 'deadline' : 'unsupported', anchor: null, anchorMs: null,
-        cutoffMs: null, observedUntilMs: Math.min(last.now, c.timeoutMs), windowMs: c.settleMs } : emptySample(c).lcp;
-      sample.metrics.lcpMs = null; sample.metrics.reportReadyMs = null;
-      sample.reason = !instrumented && last?.support.paint && last.fcpMs === null ? 'no-paint' : 'deadline';
-      sample.documentCache = cache;
-      return done(null);
+      sample.metrics = emptySample(c).metrics;
+      if (!last) { sample.lcp = emptySample(c).lcp; sample.reason = 'deadline'; return done(); }
+      partial(null, null);
+      return done();
     }
     return scrub(sample, c, reason);
   } finally { await page.close(); }
 }
-// The SDK generation is armed by the first matching input event on the resolved target,
-// so work before dispatch, or an action that never dispatches, cannot satisfy the step.
-async function performStep(page, step, generation, deadline) {
+const until = async (check, deadline) => {
+  while (Date.now() < deadline) {
+    if (await check().catch(() => false)) return true;
+    await pause(20);
+  }
+  return false;
+};
+// Each step is attributed to the input Pulse itself dispatches:
+// - click: the first trusted pointerdown on the resolved target (Playwright's click);
+// - type: the first trusted input event on the target (Playwright's fill); synthetic events never arm;
+// - select: a runner-owned dispatch that arms the SDK and then sets the option and fires input/change.
+// Work before dispatch cannot satisfy a step; unrelated work after a valid dispatch is not provably causal.
+export async function performStep(page, step, generation, deadline) {
   const remaining = () => Math.max(1, deadline - Date.now());
   const locator = page.locator(step.selector);
   let handle;
@@ -304,42 +375,66 @@ async function performStep(page, step, generation, deadline) {
   } catch (error) {
     throw new Outcome(/strict mode violation/i.test(error.message ?? '') ? 'action-target-ambiguous' : 'action-target-missing');
   }
-  const type = step.action === 'click' ? 'pointerdown' : 'input';
+  let arm;
   try {
-    await handle.evaluate((element, { id, required, type, trusted }) => {
-      const arm = { token: null, error: false, startMs: null };
-      Object.defineProperty(window, '__pulseArm', { value: arm, configurable: true });
-      const listener = event => {
-        if ((trusted && !event.isTrusted) || !event.composedPath().includes(element)) return;
-        window.removeEventListener(type, listener, true);
+    if (step.action === 'select') {
+      if (!await until(async () => await handle.isVisible() && await handle.isEnabled(), deadline)) throw new Outcome('action-failed');
+      arm = await beforeDeadline(handle.evaluate((element, { id, required, value }) => {
+        if (!(element instanceof HTMLSelectElement) || element.multiple || element.matches(':disabled')) return { error: 'action-failed' };
+        const option = [...element.options].find(o => o.value === value);
+        if (!option || option.disabled) return { error: 'action-failed' };
+        if (element.value === value) return { error: 'action-no-op' };
+        let token, startMs;
         try {
-          arm.token = { ...window.__rayfinPulse.beginInteraction(id, required) };
-          arm.startMs = window.__rayfinPulse.snapshot().startMs;
-        } catch { arm.error = true; }
-      };
-      window.addEventListener(type, listener, true);
-    }, { id: step.id, required: step.requiredVisuals, type, trusted: step.action === 'click' });
-    const options = { timeout: remaining() };
-    if (step.action === 'click') await beforeDeadline(handle.click(options), deadline);
-    if (step.action === 'select') await beforeDeadline(handle.selectOption(step.value, options), deadline);
-    if (step.action === 'type') await beforeDeadline(handle.fill(step.value, options), deadline);
+          token = { ...window.__rayfinPulse.beginInteraction(id, required) };
+          startMs = window.__rayfinPulse.snapshot().startMs;
+        } catch { return { error: 'invalid-instrumentation' }; }
+        option.selected = true;
+        element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        element.dispatchEvent(new Event('change', { bubbles: true }));
+        return { token, startMs };
+      }, { id: step.id, required: step.requiredVisuals, value: step.value }), deadline);
+      if (arm.error) throw new Outcome(arm.error);
+    } else {
+      if (step.action === 'type') {
+        if (!await until(() => handle.isEditable(), deadline)) throw new Outcome('action-failed');
+        const prior = await handle.evaluate(e => 'value' in e ? e.value : e.textContent);
+        if (prior === step.value) throw new Outcome('action-no-op');
+      }
+      await handle.evaluate((element, { id, required, type }) => {
+        const state = { token: null, error: false, startMs: null };
+        Object.defineProperty(window, '__pulseArm', { value: state, configurable: true });
+        const listener = event => {
+          if (!event.isTrusted || !event.composedPath().includes(element)) return;
+          window.removeEventListener(type, listener, true);
+          try {
+            state.token = { ...window.__rayfinPulse.beginInteraction(id, required) };
+            state.startMs = window.__rayfinPulse.snapshot().startMs;
+          } catch { state.error = true; }
+        };
+        window.addEventListener(type, listener, true);
+      }, { id: step.id, required: step.requiredVisuals, type: step.action === 'click' ? 'pointerdown' : 'input' });
+      const options = { timeout: remaining() };
+      if (step.action === 'click') await beforeDeadline(handle.click(options), deadline);
+      if (step.action === 'type') await beforeDeadline(handle.fill(step.value, options), deadline);
+      arm = await beforeDeadline(page.evaluate(() => window.__pulseArm ?? null), deadline)
+        .catch(() => { throw new Outcome('action-failed'); });
+      if (!arm || arm.error) throw new Outcome(arm?.error ? 'invalid-instrumentation' : 'action-not-observed');
+      if (!arm.token) throw new Outcome('action-not-observed');
+    }
   } catch (error) {
     throw error instanceof Outcome && error.reason !== 'deadline' ? error : new Outcome('action-failed');
   } finally { await handle.dispose().catch(() => {}); }
-  const arm = await beforeDeadline(page.evaluate(() => window.__pulseArm ?? null), deadline)
-    .catch(() => { throw new Outcome('action-failed'); });
-  if (!arm || arm.error) throw new Outcome(arm?.error ? 'invalid-instrumentation' : 'action-not-observed');
-  if (!arm.token) throw new Outcome('action-not-observed');
   invariant(arm.token.generation === generation + 1 && arm.token.stepId === step.id, 'invalid-instrumentation');
   return { generation: arm.token.generation, startMs: arm.startMs };
 }
 // Assemble spans under one export budget: interactions and load structure first, then
 // navigation phases, app spans and finally long tasks. Truncation is counted, never silent.
-function finalize(sample, c, browser, appSpans, layoutMs, stepWindows, loadCutoff, droppedSdk) {
+function finalize(sample, c, browser, navSpans, appSpans, layoutMs, stepWindows, loadLimit, droppedSdk) {
   const out = [];
   for (const w of stepWindows) if (w.endMs !== null) out.push({ source: 'runner', id: w.id, phase: 'interaction', stepId: w.id, startMs: w.startMs, endMs: w.endMs });
   if (layoutMs !== null && Number.isFinite(layoutMs)) out.push({ source: 'app', id: c.reportId, phase: 'navigation-to-layout', stepId: null, startMs: 0, endMs: layoutMs });
-  for (const s of browser?.navSpans ?? []) out.push({ source: 'browser', id: 'navigation', phase: s.phase, stepId: null, startMs: s.startMs, endMs: s.endMs });
+  for (const s of navSpans) out.push({ source: 'browser', id: 'navigation', phase: s.phase, stepId: null, startMs: s.startMs, endMs: s.endMs });
   const stepIds = new Set(c.steps.map(s => s.id));
   for (const spans of appSpans.values()) {
     for (const s of spans) {
@@ -349,8 +444,8 @@ function finalize(sample, c, browser, appSpans, layoutMs, stepWindows, loadCutof
   }
   let dropped = droppedSdk + (browser?.droppedTasks ?? 0);
   for (const t of browser?.tasks ?? []) {
-    // Long tasks are attributed only to the load window or an observed step window.
-    const window = loadCutoff !== null && t.startMs <= loadCutoff ? { id: null } :
+    // Long tasks are attributed only to the frozen load window or an observed step window.
+    const window = loadLimit !== null && t.startMs <= loadLimit ? { id: null } :
       stepWindows.find(w => t.startMs >= w.startMs && (w.endMs === null || t.startMs <= w.endMs));
     if (window) out.push({ source: 'browser', id: 'main-thread', phase: t.phase, stepId: window.id, startMs: t.startMs, endMs: t.endMs });
   }
@@ -388,7 +483,8 @@ export async function run(input) {
         samples.push(await capture(context, c));
       } finally { await context.close(); }
     }
-    return validateResult({ schema: 'rayfin-pulse', version: 1, appId: c.appId,
+    // Fit the shared reader byte budget so every returned result can be written and reopened.
+    return fitResult({ schema: 'rayfin-pulse', version: 1, appId: c.appId,
       environment: c.environment, label: c.label, evidence: c.evidence,
       conditions: conditions(c, browser.version()), samples });
   } finally { await browser.close(); }

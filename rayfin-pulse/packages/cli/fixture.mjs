@@ -5,18 +5,30 @@ import { fileURLToPath } from 'node:url';
 
 // Tenant-neutral synthetic report served on loopback only. Routes model the
 // fail-closed paths the runner must classify; no data or sign-in is real.
+const frames = {
+  '/hidden-frame': '<iframe src="/auth" style="display:none"></iframe><iframe src="/auth" width="0" height="0" style="border:0"></iframe>',
+  '/frame-denied': '<iframe src="/denied" width="300" height="80"></iframe>',
+  '/frame-denied-hidden': '<iframe src="/denied" style="display:none"></iframe>',
+  '/frame-recover': '<iframe id="child" src="/denied" width="300" height="80" style="display:none"></iframe>',
+  '/frame-late-denied': '<iframe id="child" src="/ok-frame" width="300" height="80"></iframe>'
+};
+const locked = path => path === '/locked' || path === '/unrelated-input' ? ' disabled' : '';
 const page = path => `<!doctype html><html><head><style>
   .signed-out [data-rayfin-auth]{display:block!important}
+  ${path === '/late-fcp' ? 'body{opacity:0}body.shown{opacity:1}' : ''}
 </style></head><body><h1>Tenant-neutral synthetic report</h1>
   <div id="summary">Loading</div><div id="trend">Loading</div><div id="detail" hidden>Detail</div>
   <div data-rayfin-auth="app" style="display:none">Synthetic sign-in gate</div>
-  <button id="filter"${path === '/unrelated' ? ' disabled' : ''}>Synthetic filter</button>
+  <button id="filter"${path === '/unrelated' || path === '/locked' ? ' disabled' : ''}>Synthetic filter</button>
   <button id="tab">Detail tab</button><button id="swallow">Swallowed</button>
-  <input id="entry"><select id="choice"><option>a</option><option>b</option></select>
-  ${path === '/hidden-frame' ? '<iframe src="/auth" style="display:none"></iframe><iframe src="/auth" width="0" height="0" style="border:0"></iframe>' : ''}
+  <input id="entry"${locked(path)}><select id="choice"${locked(path)}><option>a</option><option>b</option></select>
+  ${frames[path] ?? ''}
   <script type="module">
   import { createPulse } from '/sdk.js';
   const path=location.pathname;
+  // Records every input/change so tests can verify which dispatch a step was attributed to.
+  const log=window.__fixtureLog=[];
+  for(const type of ['input','change'])addEventListener(type,e=>log.push({type,id:e.target.id,trusted:e.isTrusted,value:e.target.value,at:performance.now()}),true);
   if(path==='/replace'&&!sessionStorage.getItem('replaced')){
     sessionStorage.setItem('replaced','1');setTimeout(()=>location.reload(),60);
   }
@@ -46,10 +58,29 @@ const page = path => `<!doctype html><html><head><style>
     setTimeout(()=>render(pulse.scope,10),250);
     setTimeout(()=>{document.getElementById('filter').disabled=false;},450);
   }
+  if(path==='/unrelated-input'){
+    // Pre-dispatch app work on the same controls, including the requested values, then reverts.
+    setTimeout(()=>{
+      const entry=document.getElementById('entry'),choice=document.getElementById('choice');
+      entry.value='synthetic';entry.dispatchEvent(new Event('input',{bubbles:true}));
+      choice.value='b';choice.dispatchEvent(new Event('input',{bubbles:true}));choice.dispatchEvent(new Event('change',{bubbles:true}));
+      render(pulse.scope,10);entry.value='';choice.value='a';
+    },700);
+    setTimeout(()=>{document.getElementById('entry').disabled=false;document.getElementById('choice').disabled=false;},1000);
+  }
+  if(path==='/frame-recover'){
+    const child=document.getElementById('child');
+    child.onload=()=>{if(child.src.endsWith('/ok-frame'))child.style.display='';};
+    setTimeout(()=>{child.src='/ok-frame';},30);
+  }
+  if(path==='/frame-late-denied')setTimeout(()=>{document.getElementById('child').src='/denied';},150);
+  if(path==='/reset-load')setTimeout(()=>{pulse=window.__rayfinPulse=createPulse({reportId:'report',visualIds:pool,spanIds:['boot']});},400);
+  if(path==='/fail-late')setTimeout(()=>pulse.visualFailed('summary',first),400);
   if(path==='/late-lcp')setTimeout(()=>{const d=document.createElement('p');d.style.fontSize='40px';d.textContent='Late large synthetic content '.repeat(60);document.body.append(d);},900);
   window.addEventListener('pointerdown',e=>{if(e.target.id==='swallow')e.stopImmediatePropagation();},true);
   function interact(){
-    if(path==='/unrelated')return;
+    if(path==='/unrelated'||path==='/unrelated-input')return;
+    if(path==='/late-fcp')document.body.classList.add('shown');
     if(path==='/reset')pulse=window.__rayfinPulse=createPulse({reportId:'report',visualIds:['summary','trend']});
     const token=path==='/stale'?first:pulse.scope;
     if(path==='/late-auth'){
@@ -85,6 +116,8 @@ export async function startFixture() {
       }
       response.writeHead(200, headers); response.end(page(path)); return;
     }
+    if (path === '/denied') { response.writeHead(403, { 'Content-Type': 'text/plain' }); response.end('Denied'); return; }
+    if (path === '/ok-frame') { response.writeHead(200, { 'Content-Type': 'text/html' }); response.end('<p>Synthetic child</p>'); return; }
     response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
     if (path === '/auth') { response.end('<div data-rayfin-auth="app">Synthetic sign-in gate</div>'); return; }
     if (path === '/browser') { response.end('<h1>Uninstrumented fixture</h1>'); return; }

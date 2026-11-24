@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPulse, createRum } from '@rayfin-pulse/sdk';
-import { compare, validateResult, summarize, canonical } from '@rayfin-pulse/sdk/schema';
+import { compare, validateResult, summarize, canonical, fitResult, serializeResult } from '@rayfin-pulse/sdk/schema';
+import { frameGate } from '../packages/cli/runner.mjs';
 import { scenario } from '../packages/cli/scenario.mjs';
 import { openResults } from '../packages/cli/server.mjs';
 import { preflightOutput, formatComparison, errorCode, guidance } from '../packages/cli/cli.mjs';
@@ -36,7 +37,7 @@ export function browserOnly() {
   r.samples.forEach(s=>{
     Object.assign(s,{status:'not-instrumented',reason:'browser-only',spans:[]});
     s.metrics.reportReadyMs=null;
-    s.lcp={state:'settled',anchor:'fcp',anchorMs:20,cutoffMs:120,observedUntilMs:120,windowMs:100};
+    s.lcp={state:'window-limited',anchor:'fcp',anchorMs:20,cutoffMs:120,observedUntilMs:120,windowMs:100};
   });
   return r;
 }
@@ -168,7 +169,13 @@ test('validator rejects data-bearing fields, unsupported schema and contradictor
     stepWithoutInteraction:r=>{withStep(r);r.samples[0].spans=r.samples[0].spans.filter(s=>s.phase!=='interaction');},
     stepSpanMismatch:r=>{withStep(r);r.samples[0].spans.find(s=>s.phase==='interaction').endMs+=5;},
     noPaintWithAnchor:r=>{const b=browserOnly();Object.assign(r,b);r.samples[0].status='incomplete';r.samples[0].reason='no-paint';},
-    primerWithTiming:r=>{r.samples[0].status='failed';r.samples[0].reason='primer-failed';}
+    primerWithTiming:r=>{r.samples[0].status='failed';r.samples[0].reason='primer-failed';},
+    browserOnlySettled:r=>{Object.assign(r,browserOnly());r.samples[0].lcp.state='settled';},
+    instrumentedWindowLimited:r=>r.samples[0].lcp.state='window-limited',
+    fcpAfterCutoff:r=>r.samples[0].metrics.fcpMs=150,
+    partialMetricPastObservation:r=>{Object.assign(r.samples[1],{status:'incomplete',reason:'deadline'});
+      r.samples[1].metrics={ttfbMs:10,fcpMs:950,lcpMs:null,reportReadyMs:null};
+      Object.assign(r.samples[1].lcp,{state:'deadline',anchor:null,anchorMs:null,cutoffMs:null,observedUntilMs:900});}
   };
   for(const [name,mutate] of Object.entries(cases)){
     const r=result();mutate(r);assert.throws(()=>validateResult(r),undefined,name);
@@ -180,6 +187,9 @@ test('validator rejects data-bearing fields, unsupported schema and contradictor
   assert.equal(summarize(honest).statusCounts.incomplete,1);assert.equal(summarize(honest).reasonCounts.deadline,1);
   assert.doesNotThrow(()=>validateResult(scrubbedSample(result(),'auth-gate')));
   assert.doesNotThrow(()=>validateResult(scrubbedSample(result(),'primer-failed')));
+  // A late first paint (after the frozen cutoff) is an honest null, not a validation failure.
+  const lateFcp=result();lateFcp.samples[0].metrics.fcpMs=null;lateFcp.samples[0].metrics.lcpMs=null;
+  assert.doesNotThrow(()=>validateResult(lateFcp));
 });
 test('scenario rejects unknown executable escape hatches and unsafe inputs',()=>{
   for(const config of [{url:'file:///private'}, {url:'http://user:pass@localhost'}, {url:'http://localhost',prepareModule:'private'},
@@ -252,4 +262,49 @@ test('local server serves only allow-listed files and denies hostile origins and
     assert.equal(hostileHost,403);
     assert.equal((await fetch(url+'/',{method:'POST'})).status,403);
   }finally{await new Promise(resolve=>server.close(resolve));}
+});
+
+test('step comparison uses the ordered union and keeps candidate-only summaries',()=>{
+  const a=withStep(result()),b=withStep(result());b.label='candidate';
+  b.conditions.steps[0].id='tab';b.samples.forEach(s=>{s.steps[0].id='tab';s.spans.find(x=>x.phase==='interaction').id='tab';
+    s.spans.find(x=>x.phase==='interaction').stepId='tab';});
+  const [c]=compare([a,b]);
+  assert.deepEqual(Object.keys(c.steps),['filter','tab']);
+  assert.equal(c.steps.filter.candidate,null);assert.equal(c.steps.filter.reason,'missing-in-candidate');
+  assert.equal(c.steps.tab.baseline,null);assert.equal(c.steps.tab.candidate.p50,50);assert.equal(c.steps.tab.deltaMs,null);
+  for(const format of ['text','markdown','json'])assert.doesNotThrow(()=>formatComparison([c],format));
+  assert.match(formatComparison([c],'markdown'),/step:tab \| n\/a \| 50 \| n\/a \| missing \/ 2 \| missing-in-baseline/);
+});
+test('fitResult keeps interactions, truncates optional spans truthfully and rejects the impossible',()=>{
+  const r=withStep(result());
+  r.conditions.spanBudget=5000;
+  r.samples.forEach(s=>{for(let i=0;i<400;i++)s.spans.push({source:'app',id:'summary',phase:'query-wait',stepId:null,startMs:i,endMs:i+1});});
+  const size=Buffer.byteLength(serializeResult(r));
+  assert.equal(fitResult(r,size),r);
+  const fitted=fitResult(r,size-1);
+  assert.ok(Buffer.byteLength(serializeResult(fitted))<=size-1);
+  fitted.samples.forEach((s,i)=>{
+    assert.ok(s.spans.some(x=>x.phase==='interaction'));
+    assert.equal(s.spans.length+s.truncatedSpans,r.samples[i].spans.length+r.samples[i].truncatedSpans);
+  });
+  assert.ok(fitted.samples.some(s=>s.truncatedSpans>0));
+  assert.throws(()=>fitResult(r,1000),/result-too-large/);
+});
+test('frame gate: visible 401/403 child gates, hidden child does not, uninspectable visible child is not absence',async()=>{
+  const frame=({status,visible=true,url='http://127.0.0.1/x',broken=false,detached=false})=>{
+    const f={url:()=>url,isDetached:()=>detached,parentFrame:()=>main,
+      frameElement:async()=>{if(broken)throw new Error('gone');return {evaluate:async()=>visible,dispose:async()=>{}};},
+      evaluate:async()=>{if(broken)throw new Error('gone');return false;},status};
+    return f;
+  };
+  const main={parentFrame:()=>null};
+  const page=list=>({frames:()=>[main,...list],mainFrame:()=>main});
+  const c={auth:[]};
+  const gate=(list)=>frameGate(page(list),c,new Map(list.filter(f=>f.status).map(f=>[f,f.status])));
+  assert.equal(await gate([frame({status:403})]),true);
+  assert.equal(await gate([frame({status:401})]),true);
+  assert.equal(await gate([frame({status:403,visible:false})]),false);
+  assert.equal(await gate([frame({status:200})]),false);
+  assert.equal(await gate([frame({status:403,detached:true})]),false);
+  await assert.rejects(gate([frame({status:200,broken:true})]),{reason:'frame-uninspectable'});
 });

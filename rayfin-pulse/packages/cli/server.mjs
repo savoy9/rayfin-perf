@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { readFile, open } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { validateResult, invariant } from '@rayfin-pulse/sdk/schema';
+import { validateResult, invariant, MAX_RESULT_BYTES, serializeResult } from '@rayfin-pulse/sdk/schema';
 
 export async function readResults(files) {
   invariant(files.length <= 30, 'too-many-files');
@@ -9,7 +9,7 @@ export async function readResults(files) {
     const handle = await open(file, 'r');
     try {
       const info = await handle.stat();
-      invariant(info.isFile() && info.size <= 10 * 1024 * 1024, 'file-too-large');
+      invariant(info.isFile() && info.size <= MAX_RESULT_BYTES, 'file-too-large');
       const bytes = Buffer.alloc(info.size + 1);
       const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
       invariant(bytesRead <= info.size, 'file-changed');
@@ -19,7 +19,8 @@ export async function readResults(files) {
 }
 export async function openResults(results = [], port = 0) {
   invariant(Array.isArray(results) && results.length <= 30, 'too-many-files');
-  results.forEach(validateResult);
+  // Same per-result byte budget as file readers and the browser import.
+  results.forEach(r => invariant(Buffer.byteLength(serializeResult(validateResult(r))) <= MAX_RESULT_BYTES, 'file-too-large'));
   const assets = new Map([
     ['/', ['text/html', new URL('./dashboard/index.html', import.meta.url)]],
     ['/app.js', ['text/javascript', new URL('./dashboard/app.js', import.meta.url)]],

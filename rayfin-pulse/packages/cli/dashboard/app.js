@@ -1,4 +1,4 @@
-import { validateResult, summarize, compare, metricNames } from './schema.js';
+import { validateResult, summarize, compare, metricNames, MAX_RESULT_BYTES } from './schema.js';
 let results = [], mode = 'overview', selected = 0, selectedSample = null;
 const content = document.querySelector('#content'), error = document.querySelector('#error');
 const SVG = 'http://www.w3.org/2000/svg';
@@ -64,17 +64,27 @@ function overview(result, summary, base, c) {
     node('h3', name, card); node('strong', ms(m.p50), card);
     node('p', `p75 ${ms(m.p75)} | coverage ${m.count}/${result.samples.length}`, card);
     if (c) node('p', c.metrics[name].reason ? `Delta withheld: ${c.metrics[name].reason}` : `Delta ${ms(c.metrics[name].deltaMs)}`, card);
+    if (name === 'lcpMs') node('p', summary.lcpWindow.limited ?
+      `Window-limited: largest paint within ${ms(summary.lcpWindow.windowMs)} after FCP; later visuals may render after it` :
+      `Settled ${ms(summary.lcpWindow.windowMs)} after report-ready`, card);
     const max = Math.max(1, ...m.values, ...(b?.values ?? []));
     card.append(strip(m.values, b?.values ?? [], max, name));
   }
-  if (result.conditions.steps.length) {
+  // Ordered union of baseline and candidate steps; a missing side is explicit and its delta withheld.
+  const stepIds = c ? Object.keys(c.steps) : result.conditions.steps.map(s => s.id);
+  if (stepIds.length) {
     node('h3', 'Declared steps (input dispatch to report ready)');
     const table = node('table'), head = node('tr', null, table);
     ['Step', 'Action', 'p50', 'p75', 'Coverage', ...(c ? ['Baseline p50', 'Delta'] : [])].forEach(x => node('th', x, head));
-    for (const step of result.conditions.steps) {
-      const s = summary.steps[step.id], row = node('tr', null, table);
-      const cells = [step.id, step.action, ms(s.p50), ms(s.p75), `${s.count}/${result.samples.length}`];
-      if (c) cells.push(ms(c.steps[step.id].baseline.p50), c.steps[step.id].reason ? `withheld: ${c.steps[step.id].reason}` : ms(c.steps[step.id].deltaMs));
+    for (const id of stepIds) {
+      const declared = result.conditions.steps.find(s => s.id === id) ?? base?.conditions.steps.find(s => s.id === id);
+      const s = summary.steps[id] ?? null, row = node('tr', null, table);
+      const cells = [id, declared.action, s ? ms(s.p50) : 'missing', s ? ms(s.p75) : 'missing',
+        s ? `${s.count}/${result.samples.length}` : 'not in this run'];
+      if (c) {
+        const d = c.steps[id];
+        cells.push(d.baseline ? ms(d.baseline.p50) : 'missing', d.reason ? `withheld: ${d.reason}` : ms(d.deltaMs));
+      }
       cells.forEach(x => node('td', x, row));
     }
   }
@@ -151,7 +161,7 @@ document.querySelector('#files').onchange = async event => {
   try {
     const files = [...event.target.files]; if (files.length > 30) throw new Error('too-many-files');
     const loaded = await Promise.all(files.map(async f => {
-      if (f.size > 10 * 1024 * 1024) throw new Error('file-too-large');
+      if (f.size > MAX_RESULT_BYTES) throw new Error('file-too-large');
       return validateResult(JSON.parse(await f.text()));
     }));
     results = loaded; selected = 0; selectedSample = null; render();
