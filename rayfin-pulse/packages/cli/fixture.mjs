@@ -10,7 +10,9 @@ const frames = {
   '/frame-denied': '<iframe src="/denied" width="300" height="80"></iframe>',
   '/frame-denied-hidden': '<iframe src="/denied" style="display:none"></iframe>',
   '/frame-recover': '<iframe id="child" src="/denied" width="300" height="80" style="display:none"></iframe>',
-  '/frame-late-denied': '<iframe id="child" src="/ok-frame" width="300" height="80"></iframe>'
+  '/frame-late-denied': '<iframe id="child" src="/ok-frame" width="300" height="80"></iframe>',
+  '/frame-held': '<iframe id="child" width="300" height="80" style="display:none"></iframe>',
+  '/frame-same-recover': '<iframe id="child" width="300" height="80" style="display:none"></iframe>'
 };
 const locked = path => path === '/locked' || path === '/unrelated-input' ? ' disabled' : '';
 const page = path => `<!doctype html><html><head><style>
@@ -21,7 +23,10 @@ const page = path => `<!doctype html><html><head><style>
   <div data-rayfin-auth="app" style="display:none">Synthetic sign-in gate</div>
   <button id="filter"${path === '/unrelated' || path === '/locked' ? ' disabled' : ''}>Synthetic filter</button>
   <button id="tab">Detail tab</button><button id="swallow">Swallowed</button>
-  <input id="entry"${locked(path)}><select id="choice"${locked(path)}><option>a</option><option>b</option></select>
+  <input id="entry"${locked(path)}><select id="choice"${locked(path)}><option>a</option>${
+    path === '/late-options' ? '' : path === '/disabled-group' ?
+      '<optgroup disabled><option>b</option></optgroup>' : '<option>b</option>'}</select>
+  <input id="native" type="date" value="2026-01-01">
   ${frames[path] ?? ''}
   <script type="module">
   import { createPulse } from '/sdk.js';
@@ -74,6 +79,28 @@ const page = path => `<!doctype html><html><head><style>
     setTimeout(()=>{child.src='/ok-frame';},30);
   }
   if(path==='/frame-late-denied')setTimeout(()=>{document.getElementById('child').src='/denied';},150);
+  if(path==='/frame-held'){
+    const child=document.getElementById('child');
+    child.onload=()=>{
+      if(child.contentWindow.location.pathname!=='/denied')return;
+      // Keep the denial hidden until a replacement request/response is already pending.
+      child.src='/held-frame';
+      setTimeout(()=>{child.style.display='';},150);
+    };
+    child.src='/denied';
+  }
+  if(path==='/frame-same-recover'){
+    const child=document.getElementById('child');let loads=0;
+    child.onload=()=>{
+      if(++loads===1)child.contentWindow.location.reload();
+      else child.style.display='';
+    };
+    child.src='/same-frame';
+  }
+  if(path==='/late-options')setTimeout(()=>{
+    const option=new Option('b','b');option.disabled=true;document.getElementById('choice').append(option);
+    setTimeout(()=>{option.disabled=false;window.__optionEnabledAt=performance.now();},150);
+  },650);
   if(path==='/reset-load')setTimeout(()=>{pulse=window.__rayfinPulse=createPulse({reportId:'report',visualIds:pool,spanIds:['boot']});},400);
   if(path==='/fail-late')setTimeout(()=>pulse.visualFailed('summary',first),400);
   if(path==='/late-lcp')setTimeout(()=>{const d=document.createElement('p');d.style.fontSize='40px';d.textContent='Late large synthetic content '.repeat(60);document.body.append(d);},900);
@@ -100,7 +127,8 @@ const page = path => `<!doctype html><html><head><style>
 export async function startFixture() {
   const sdk = await readFile(new URL(import.meta.resolve('@rayfin-pulse/sdk')));
   const schema = await readFile(new URL(import.meta.resolve('@rayfin-pulse/sdk/schema')));
-  const stats = { revalidated: 0 };
+  const stats = { revalidated: 0, heldRequests: 0, sameFrameRequests: 0 };
+  const held = new Set();
   const server = createServer((request, response) => {
     const path = new URL(request.url, 'http://fixture').pathname;
     if (path === '/sdk.js' || path === '/schema.js') {
@@ -118,6 +146,14 @@ export async function startFixture() {
     }
     if (path === '/denied') { response.writeHead(403, { 'Content-Type': 'text/plain' }); response.end('Denied'); return; }
     if (path === '/ok-frame') { response.writeHead(200, { 'Content-Type': 'text/html' }); response.end('<p>Synthetic child</p>'); return; }
+    if (path === '/held-frame') {
+      stats.heldRequests++; held.add(response); return;
+    }
+    if (path === '/same-frame') {
+      const status = ++stats.sameFrameRequests % 2 ? 403 : 200;
+      response.writeHead(status, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+      response.end('<p>Synthetic child</p>'); return;
+    }
     response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
     if (path === '/auth') { response.end('<div data-rayfin-auth="app">Synthetic sign-in gate</div>'); return; }
     if (path === '/browser') { response.end('<h1>Uninstrumented fixture</h1>'); return; }
@@ -129,7 +165,16 @@ export async function startFixture() {
     response.end(page(path));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  return { server, stats, url: `http://127.0.0.1:${server.address().port}` };
+  return { server, stats, releaseHeld: (headersOnly = false) => {
+    for (const response of held) {
+      if (!response.headersSent) {
+        response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+        response.flushHeaders();
+      }
+      if (!headersOnly) response.end('<p>Recovered synthetic child</p>');
+    }
+    if (!headersOnly) held.clear();
+  }, url: `http://127.0.0.1:${server.address().port}` };
 }
 const invoked = () => {
   try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPulse, createRum } from '@rayfin-pulse/sdk';
 import { compare, validateResult, summarize, canonical, fitResult, serializeResult } from '@rayfin-pulse/sdk/schema';
-import { frameGate } from '../packages/cli/runner.mjs';
+import { frameGate, performStep } from '../packages/cli/runner.mjs';
 import { scenario } from '../packages/cli/scenario.mjs';
 import { openResults } from '../packages/cli/server.mjs';
 import { preflightOutput, formatComparison, errorCode, guidance } from '../packages/cli/cli.mjs';
@@ -294,17 +294,32 @@ test('frame gate: visible 401/403 child gates, hidden child does not, uninspecta
   const frame=({status,visible=true,url='http://127.0.0.1/x',broken=false,detached=false})=>{
     const f={url:()=>url,isDetached:()=>detached,parentFrame:()=>main,
       frameElement:async()=>{if(broken)throw new Error('gone');return {evaluate:async()=>visible,dispose:async()=>{}};},
-      evaluate:async()=>{if(broken)throw new Error('gone');return false;},status};
+      evaluate:async()=>{if(broken)throw new Error('gone');return {docId:'owned-document',status,authSeen:false,blank:false};},status};
     return f;
   };
   const main={parentFrame:()=>null};
   const page=list=>({frames:()=>[main,...list],mainFrame:()=>main});
   const c={auth:[]};
-  const gate=(list)=>frameGate(page(list),c,new Map(list.filter(f=>f.status).map(f=>[f,f.status])));
+  const gate=(list)=>frameGate(page(list),c);
   assert.equal(await gate([frame({status:403})]),true);
   assert.equal(await gate([frame({status:401})]),true);
   assert.equal(await gate([frame({status:403,visible:false})]),false);
   assert.equal(await gate([frame({status:200})]),false);
   assert.equal(await gate([frame({status:403,detached:true})]),false);
+  await assert.rejects(gate([frame({status:0})]),{reason:'frame-uninspectable'});
   await assert.rejects(gate([frame({status:200,broken:true})]),{reason:'frame-uninspectable'});
+});
+test('step deadline bounds stalled actionability and prevents dispatch after exhausted preparation',async()=>{
+  let fills=0,clicks=0,disposed=0;
+  const handle={evaluate:async()=>true,isEditable:()=>new Promise(()=>{}),
+    fill:async()=>fills++,click:async()=>clicks++,dispose:async()=>disposed++};
+  const page={locator:()=>({waitFor:async()=>{},elementHandle:async()=>handle})};
+  const started=Date.now();
+  await assert.rejects(performStep(page,{id:'entry',action:'type',selector:'#entry',value:'x',requiredVisuals:['summary']},
+    1,started+60),{reason:'action-failed'});
+  assert.ok(Date.now()-started<500);
+  assert.equal(fills,0);assert.equal(clicks,0);assert.equal(disposed,1);
+  await assert.rejects(performStep(page,{id:'entry',action:'type',selector:'#entry',value:'x',requiredVisuals:['summary']},
+    1,Date.now()-1));
+  assert.equal(fills,0);assert.equal(clicks,0);
 });

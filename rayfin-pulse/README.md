@@ -110,7 +110,11 @@ step.requiredVisuals)` bound to the input Pulse itself dispatches, never while
 Playwright waits for actionability: `click` arms on the first trusted
 `pointerdown` from Playwright's click on the resolved element; `type` waits until
 the control is editable and arms on the first trusted `input` from Playwright's
-`fill`; `select` is **runner-owned**: once the single-select control is visible
+`fill`. The beta supports only text-capable input types (`text`, `email`,
+`number`, `password`, `search`, `tel`, `url`), textarea and contenteditable on
+this trusted typing path. Other controls (including date/time/color/range) fail
+with `action-unsupported-control` **before** `fill` can mutate them; there is no
+synthetic typing fallback. `select` is **runner-owned**: once the single-select control is visible
 and enabled and the requested option exists and is enabled, one in-page call arms
 the SDK, selects the option and dispatches `input` then `change` (bubbling,
 **untrusted** events with ordinary DOM semantics). App-generated or earlier events
@@ -166,7 +170,11 @@ interaction spans; lower-priority spans are dropped and counted in
 `action-target-missing`, `action-target-ambiguous`, `action-failed`, `action-no-op`,
 or `action-not-observed` (dispatch produced no new generation) and are distinct from
 slow readiness (`step-deadline`). Step deadlines bound the whole attempt
-including locator resolution. Up to 20 steps / 100 visuals /
+including locator resolution, option arrival/enablement, preparation and
+dispatch. A disabled optgroup also disables its options. The select dispatch
+rechecks connection, visibility, enabled state and the deadline in-page before
+arming or changing the value. Expired input listeners cannot arm a later event.
+Up to 20 steps / 100 visuals /
 30 samples; a sample's page and context are always closed. Cold means a fresh
 nonpersistent context per sample. Primed means a discarded successful load in
 that same context before measurement; service workers remain blocked. A primer
@@ -189,8 +197,12 @@ A visible gate that appears at any time during the sample is latched and
 re-checked before acceptance; hidden or background frames are not treated as the
 main auth gate. A visible child frame whose current document answered HTTP
 401/403 is a gate even without a recognisable URL or marker; frame status is
-tracked per current document and reset on navigation, so hidden, detached or
-recovered frames do not latch it. A still-attached frame whose visibility or
+read from the committed document's Navigation Timing `responseStatus`, not
+pending requests or responses. A replacement request, redirect or same-document
+URL update cannot clear a committed denial; an actually committed recovery
+(including same-URL reload) can. Hidden and detached frames do not gate.
+Missing/unsupported committed status fails closed for non-blank child documents.
+A still-attached frame whose visibility or
 content cannot be inspected is not treated as absence: the sample fails with
 `frame-uninspectable` and no timings. The per-document nonce uses
 `crypto.getRandomValues`, so plain-HTTP (non-secure) development hosts work. Auth/failed samples carry no timings or spans. Authentication setup and

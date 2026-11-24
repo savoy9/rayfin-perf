@@ -58,6 +58,7 @@ function observe(auth) {
     }
     if (fcp !== null) add('navigation-to-fcp', 0, fcp);
     return { docId, authSeen: checkAuth(), support, now: performance.now(),
+      responseStatus: nav?.responseStatus ?? null,
       ttfbMs: nav?.responseStart > 0 ? nav.responseStart : null, fcpMs: support.paint ? fcp : null,
       lcp: [...lcp], tasks: [...tasks], droppedTasks, navSpans,
       // Header-only transfer of a non-empty body means the document was revalidated (304) from cache.
@@ -103,23 +104,31 @@ async function frameVisibility(frame) {
   }
   return 'visible';
 }
-async function inspectFrame(frame, c, statuses) {
+async function inspectFrame(frame, c) {
   if (frame.isDetached()) return 'clear';
   const visibility = await frameVisibility(frame);
   if (visibility !== 'visible') return visibility === 'hidden' ? 'clear' : 'unknown';
-  // A visible child document answered 401/403 is a gate even without a recognisable URL or marker.
-  if ([401, 403].includes(statuses.get(frame)) || authUrl(frame.url(), c.auth)) return 'gate';
+  if (authUrl(frame.url(), c.auth)) return 'gate';
   try {
-    return await frame.evaluate(() => window.__pulseBrowser?.().authSeen ?? false) ? 'gate' : 'clear';
+    const document = await frame.evaluate(() => {
+      const browser = window.__pulseBrowser?.();
+      return { docId: browser?.docId, authSeen: browser?.authSeen,
+        status: browser?.responseStatus, blank: ['about:blank', 'about:srcdoc'].includes(location.href) };
+    });
+    // Navigation timing belongs to the committed document, not a pending request/response.
+    // It also survives same-document URL updates and changes on same-URL replacement.
+    if (!document.docId) return 'unknown';
+    if (document.authSeen || [401, 403].includes(document.status)) return 'gate';
+    if (!document.blank && !(document.status > 0)) return 'unknown';
+    return 'clear';
   } catch { return frame.isDetached() ? 'clear' : 'unknown'; }
 }
-// statuses maps each frame to the HTTP status of its current document (reset on each navigation).
 // An inspection failure on a still-attached frame is never treated as confirmed absence.
-export async function frameGate(page, c, statuses = new Map()) {
+export async function frameGate(page, c) {
   for (const frame of page.frames()) {
     if (frame === page.mainFrame()) continue;
-    let result = await inspectFrame(frame, c, statuses);
-    if (result === 'unknown') { await pause(50); result = await inspectFrame(frame, c, statuses); }
+    let result = await inspectFrame(frame, c);
+    if (result === 'unknown') { await pause(50); result = await inspectFrame(frame, c); }
     if (result === 'gate') return true;
     if (result === 'unknown') throw new Outcome('frame-uninspectable');
   }
@@ -167,18 +176,16 @@ export async function capture(context, c) {
   const page = await context.newPage();
   const sample = emptySample(c);
   let blocked = false, finalNavigations = 0, httpError = false, cache = 'unknown', docId = null, last = null;
-  const frameStatus = new Map();
   page.on('request', request => {
     if (!request.isNavigationRequest()) return;
-    if (request.frame() !== page.mainFrame()) { frameStatus.delete(request.frame()); return; }
+    if (request.frame() !== page.mainFrame()) return;
     if (authUrl(request.url(), c.auth)) blocked = true;
   });
-  page.on('framedetached', frame => frameStatus.delete(frame));
   page.on('response', response => {
     const r = response.request(), status = response.status();
     if (!r.isNavigationRequest()) return;
     const redirect = [301, 302, 303, 307, 308].includes(status);
-    if (r.frame() !== page.mainFrame()) { if (!redirect) frameStatus.set(r.frame(), status); return; }
+    if (r.frame() !== page.mainFrame()) return;
     if ([401, 403].includes(status) || authUrl(r.url(), c.auth)) blocked = true;
     if (redirect) return;
     // 304 is a revalidated final document, not a redirect hop.
@@ -189,7 +196,7 @@ export async function capture(context, c) {
   // Every read is tied to the first verified document and current gate state. It never writes metrics.
   async function verify() {
     if (blocked) throw new Outcome('auth-gate');
-    if (authUrl(page.url(), c.auth) || await frameGate(page, c, frameStatus)) throw new Outcome('auth-gate');
+    if (authUrl(page.url(), c.auth) || await frameGate(page, c)) throw new Outcome('auth-gate');
     if (page.url() !== c.expectedUrl || finalNavigations !== 1) throw new Outcome('wrong-document');
     if (httpError) throw new Outcome('http-error');
     let state;
@@ -335,7 +342,7 @@ export async function capture(context, c) {
     // Reclassify any failure as auth if a gate is or was visible.
     if (blocked) reason = 'auth-gate';
     else if (reason !== 'auth-gate') {
-      const gated = await beforeDeadline((async () => authUrl(page.url(), c.auth) || await frameGate(page, c, frameStatus) ||
+      const gated = await beforeDeadline((async () => authUrl(page.url(), c.auth) || await frameGate(page, c) ||
         await page.mainFrame().evaluate(() => window.__pulseBrowser?.().authSeen ?? false))(), Date.now() + 500)
         .catch(() => false);
       if (gated) reason = 'auth-gate';
@@ -355,8 +362,8 @@ export async function capture(context, c) {
 }
 const until = async (check, deadline) => {
   while (Date.now() < deadline) {
-    if (await check().catch(() => false)) return true;
-    await pause(20);
+    if (await beforeDeadline(check(), deadline)) return true;
+    await pause(Math.min(20, Math.max(0, deadline - Date.now())));
   }
   return false;
 };
@@ -366,7 +373,11 @@ const until = async (check, deadline) => {
 // - select: a runner-owned dispatch that arms the SDK and then sets the option and fires input/change.
 // Work before dispatch cannot satisfy a step; unrelated work after a valid dispatch is not provably causal.
 export async function performStep(page, step, generation, deadline) {
-  const remaining = () => Math.max(1, deadline - Date.now());
+  const remaining = () => {
+    const ms = deadline - Date.now();
+    if (ms <= 0) throw new Outcome('action-failed');
+    return ms;
+  };
   const locator = page.locator(step.selector);
   let handle;
   try {
@@ -378,53 +389,83 @@ export async function performStep(page, step, generation, deadline) {
   let arm;
   try {
     if (step.action === 'select') {
-      if (!await until(async () => await handle.isVisible() && await handle.isEnabled(), deadline)) throw new Outcome('action-failed');
-      arm = await beforeDeadline(handle.evaluate((element, { id, required, value }) => {
-        if (!(element instanceof HTMLSelectElement) || element.multiple || element.matches(':disabled')) return { error: 'action-failed' };
-        const option = [...element.options].find(o => o.value === value);
-        if (!option || option.disabled) return { error: 'action-failed' };
-        if (element.value === value) return { error: 'action-no-op' };
-        let token, startMs;
-        try {
-          token = { ...window.__rayfinPulse.beginInteraction(id, required) };
-          startMs = window.__rayfinPulse.snapshot().startMs;
-        } catch { return { error: 'invalid-instrumentation' }; }
-        option.selected = true;
-        element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-        element.dispatchEvent(new Event('change', { bubbles: true }));
-        return { token, startMs };
-      }, { id: step.id, required: step.requiredVisuals, value: step.value }), deadline);
+      const selection = await until(async () => {
+        remaining();
+        arm = await beforeDeadline(handle.evaluate((element, { id, required, value, expiresAt }) => {
+          if (Date.now() >= expiresAt) return { error: 'action-failed' };
+          if (!(element instanceof HTMLSelectElement) || element.multiple) return { error: 'action-unsupported-control' };
+          const rect = element.getBoundingClientRect();
+          if (!element.isConnected || !element.checkVisibility({ visibilityProperty: true, opacityProperty: true }) ||
+            rect.width < 2 || rect.height < 2 || element.matches(':disabled')) return { waiting: true };
+          const option = [...element.options].find(o => o.value === value);
+          if (!option || option.matches(':disabled')) return { waiting: true };
+          if (element.value === value) return { error: 'action-no-op' };
+          if (Date.now() >= expiresAt) return { error: 'action-failed' };
+          let token, startMs;
+          try {
+            token = { ...window.__rayfinPulse.beginInteraction(id, required) };
+            startMs = window.__rayfinPulse.snapshot().startMs;
+          } catch { return { error: 'invalid-instrumentation' }; }
+          option.selected = true;
+          element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          element.dispatchEvent(new Event('change', { bubbles: true }));
+          return { token, startMs };
+        }, { id: step.id, required: step.requiredVisuals, value: step.value, expiresAt: deadline }), deadline);
+        return !arm.waiting;
+      }, deadline);
+      if (!selection) throw new Outcome('action-failed');
       if (arm.error) throw new Outcome(arm.error);
     } else {
       if (step.action === 'type') {
+        const supported = await beforeDeadline(handle.evaluate(element =>
+          element instanceof HTMLInputElement ?
+            ['text', 'email', 'number', 'password', 'search', 'tel', 'url'].includes(element.type) :
+            element instanceof HTMLTextAreaElement || element.isContentEditable), deadline);
+        if (!supported) throw new Outcome('action-unsupported-control');
         if (!await until(() => handle.isEditable(), deadline)) throw new Outcome('action-failed');
-        const prior = await handle.evaluate(e => 'value' in e ? e.value : e.textContent);
+        const prior = await beforeDeadline(handle.evaluate(e => 'value' in e ? e.value : e.textContent), deadline);
         if (prior === step.value) throw new Outcome('action-no-op');
       }
-      await handle.evaluate((element, { id, required, type }) => {
+      remaining();
+      await beforeDeadline(handle.evaluate((element, { id, required, type, expiresAt }) => {
+        if (Date.now() >= expiresAt) return;
+        window.__pulseArm?.cancel?.();
         const state = { token: null, error: false, startMs: null };
         Object.defineProperty(window, '__pulseArm', { value: state, configurable: true });
+        let timer;
+        state.cancel = () => { window.removeEventListener(type, listener, true); clearTimeout(timer); };
         const listener = event => {
+          if (Date.now() >= expiresAt) { state.cancel(); return; }
           if (!event.isTrusted || !event.composedPath().includes(element)) return;
-          window.removeEventListener(type, listener, true);
+          state.cancel();
           try {
             state.token = { ...window.__rayfinPulse.beginInteraction(id, required) };
             state.startMs = window.__rayfinPulse.snapshot().startMs;
           } catch { state.error = true; }
         };
         window.addEventListener(type, listener, true);
-      }, { id: step.id, required: step.requiredVisuals, type: step.action === 'click' ? 'pointerdown' : 'input' });
+        timer = setTimeout(state.cancel, Math.max(0, expiresAt - Date.now()));
+      }, { id: step.id, required: step.requiredVisuals, type: step.action === 'click' ? 'pointerdown' : 'input',
+        expiresAt: deadline }), deadline);
       const options = { timeout: remaining() };
-      if (step.action === 'click') await beforeDeadline(handle.click(options), deadline);
-      if (step.action === 'type') await beforeDeadline(handle.fill(step.value, options), deadline);
-      arm = await beforeDeadline(page.evaluate(() => window.__pulseArm ?? null), deadline)
+      if (step.action === 'click') await handle.click(options);
+      if (step.action === 'type') await handle.fill(step.value, options);
+      arm = await beforeDeadline(page.evaluate(() => {
+        const state = window.__pulseArm;
+        return state ? { token: state.token, error: state.error, startMs: state.startMs } : null;
+      }), deadline)
         .catch(() => { throw new Outcome('action-failed'); });
       if (!arm || arm.error) throw new Outcome(arm?.error ? 'invalid-instrumentation' : 'action-not-observed');
       if (!arm.token) throw new Outcome('action-not-observed');
     }
   } catch (error) {
     throw error instanceof Outcome && error.reason !== 'deadline' ? error : new Outcome('action-failed');
-  } finally { await handle.dispose().catch(() => {}); }
+  } finally {
+    if (step.action !== 'select' && Date.now() < deadline) {
+      await beforeDeadline(handle.evaluate(() => window.__pulseArm?.cancel?.()), deadline).catch(() => {});
+    }
+    await handle.dispose().catch(() => {});
+  }
   invariant(arm.token.generation === generation + 1 && arm.token.stepId === step.id, 'invalid-instrumentation');
   return { generation: arm.token.generation, startMs: arm.startMs };
 }

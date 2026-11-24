@@ -37,7 +37,7 @@ async function staticHost(folder, prefix) {
 export async function acceptance(consumer = resolve(import.meta.dirname, '..')) {
   const require = createRequire(join(consumer, 'package.json'));
   const load = spec => import(pathToFileURL(require.resolve(spec)).href);
-  const { run, capture, performStep } = await load('@rayfin-pulse/cli/runner');
+  const { run, capture, performStep, frameGate } = await load('@rayfin-pulse/cli/runner');
   const { openResults } = await load('@rayfin-pulse/cli/server');
   const { startFixture } = await load('@rayfin-pulse/cli/fixture');
   const { compare, validateResult, summarize, fitResult, serializeResult, MAX_RESULT_BYTES } = await load('@rayfin-pulse/sdk/schema');
@@ -111,11 +111,14 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
     check(late.status === 'complete' && late.metrics.lcpMs <= late.lcp.cutoffMs && late.metrics.lcpMs < 800, 'late LCP candidate after cutoff excluded');
     // Frames: a visible child 401/403 is a gate with no URL or marker; hidden or recovered children are not.
     for (const [path, status, reason] of [['/frame-denied', 'auth-required', 'auth-gate'], ['/frame-late-denied', 'auth-required', 'auth-gate'],
-      ['/frame-denied-hidden', 'complete', 'ready'], ['/frame-recover', 'complete', 'ready']]) {
+      ['/frame-denied-hidden', 'complete', 'ready'], ['/frame-recover', 'complete', 'ready'],
+      ['/frame-same-recover', 'complete', 'ready'], ['/frame-held', 'auth-required', 'auth-gate']]) {
       const s = await runOne({ url: fixture.url + path });
       check(s.status === status && s.reason === reason, `frame ${path}: ${s.status}/${s.reason}`);
       if (status !== 'complete') check(!s.spans.length && Object.values(s.metrics).every(n => n === null), `frame ${path} scrubbed`);
     }
+    check(fixture.stats.heldRequests > 0, 'denial remains gated after replacement request starts');
+    fixture.releaseHeld();
     // Load metrics are frozen at the cutoff: first paint during a later step is not a load FCP.
     const lateFcp = await runOne({ url: fixture.url + '/late-fcp', timeoutMs: 1500 });
     check(lateFcp.status === 'complete' && lateFcp.metrics.fcpMs === null && lateFcp.metrics.lcpMs === null &&
@@ -175,11 +178,17 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
       ['locked-type', { url: fixture.url + '/locked', steps: [
         { id: 'entry', action: 'type', selector: '#entry', value: 'x', requiredVisuals: ['summary'], timeoutMs: 500 }] }, 'failed', 'action-failed'],
       ['noop-select', { steps: [{ id: 'choice', action: 'select', selector: '#choice', value: 'a', requiredVisuals: ['summary'] }] }, 'failed', 'action-no-op'],
-      ['noop-type', { steps: [{ id: 'entry', action: 'type', selector: '#entry', value: '', requiredVisuals: ['summary'] }] }, 'failed', 'action-no-op']
+      ['noop-type', { steps: [{ id: 'entry', action: 'type', selector: '#entry', value: '', requiredVisuals: ['summary'] }] }, 'failed', 'action-no-op'],
+      ['late-options', { url: fixture.url + '/late-options', timeoutMs: 1800, steps: [
+        { id: 'choice', action: 'select', selector: '#choice', value: 'b', requiredVisuals: ['summary', 'trend'] }] }, 'complete', 'ready'],
+      ['disabled-group', { url: fixture.url + '/disabled-group', steps: [
+        { id: 'choice', action: 'select', selector: '#choice', value: 'b', requiredVisuals: ['summary'], timeoutMs: 300 }] }, 'failed', 'action-failed'],
+      ['native-type', { steps: [
+        { id: 'native', action: 'type', selector: '#native', value: '2026-02-03', requiredVisuals: ['summary'] }] }, 'failed', 'action-unsupported-control']
     ]) {
       const s = await runOne(extra);
       check(s.status === status && s.reason === reason, `fail closed ${name}: ${s.status}/${s.reason}`);
-      check(s.metrics.reportReadyMs === null && s.steps.every(x => x.durationMs === null), `no readiness ${name}`);
+      if (status !== 'complete') check(s.metrics.reportReadyMs === null && s.steps.every(x => x.durationMs === null), `no readiness ${name}`);
       if (['auth-required', 'failed'].includes(status)) {
         check(Object.values(s.metrics).every(n => n === null) && !s.spans.length && s.lcp.state === 'not-observed' &&
           s.documentCache === 'unknown', `scrubbed ${name}`);
@@ -271,6 +280,112 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
 
     // Local dashboard (open) parity.
     browser = await chromium.launch({ headless: true, ...(browserChannel === 'chromium' ? {} : { channel: browserChannel }) });
+    // Document status persists until commit, including same-document history updates.
+    {
+      const ctx = await browser.newContext();
+      await ctx.addInitScript(() => {
+        const docId = Array.from(crypto.getRandomValues(new Uint8Array(16))).join('-');
+        window.__pulseBrowser = () => ({ docId, responseStatus: performance.getEntriesByType('navigation')[0]?.responseStatus,
+          authSeen: false });
+      });
+      const p = await ctx.newPage(), before = fixture.stats.heldRequests;
+      await p.goto(fixture.url + '/frame-held', { waitUntil: 'domcontentloaded' });
+      await p.waitForFunction(() => document.getElementById('child').style.display === '');
+      const child = p.frames().find(f => f.parentFrame());
+      const denied = await child.evaluate(() => ({ docId: window.__pulseBrowser().docId,
+        status: performance.getEntriesByType('navigation')[0].responseStatus, path: location.pathname }));
+      check(fixture.stats.heldRequests > before && denied.path === '/denied' && denied.status === 403,
+        'owned held replacement has started while denied document is still committed');
+      check(await frameGate(p, { auth: [] }), 'held replacement request does not clear denial');
+      await child.evaluate(() => history.replaceState({}, '', '/denied#local'));
+      check(await frameGate(p, { auth: [] }), 'same-document URL change does not clear denial');
+      fixture.releaseHeld(true);
+      await p.waitForFunction(() => document.getElementById('child').contentWindow.location.pathname === '/held-frame');
+      const recovered = await child.evaluate(() => ({ docId: window.__pulseBrowser().docId,
+        status: performance.getEntriesByType('navigation')[0].responseStatus }));
+      check(recovered.docId !== denied.docId && recovered.status === 200 && !await frameGate(p, { auth: [] }),
+        'committed recovery clears denial, not its request or body completion');
+      fixture.releaseHeld(); await ctx.close();
+    }
+    // The installed Playwright version has one trusted typing path and a separate synthetic native-control path.
+    {
+      check(require('playwright-core/package.json').version === '1.58.2', 'input qualification uses installed Playwright 1.58.2');
+      const ctx = await browser.newContext(), p = await ctx.newPage();
+      await p.goto(fixture.url);
+      await p.waitForFunction(() => window.__rayfinPulse);
+      await p.locator('#native').fill('2026-02-03');
+      check(await p.evaluate(() => document.getElementById('native').value === '2026-02-03' &&
+        window.__fixtureLog.some(e => e.id === 'native' && !e.trusted)), 'native fill mutates via synthetic input in installed Playwright');
+      await p.reload(); await p.waitForFunction(() => window.__rayfinPulse);
+      await assert.rejects(performStep(p, { id: 'native', action: 'type', selector: '#native', value: '2026-02-03',
+        requiredVisuals: ['summary'] }, 1, Date.now() + 500), { reason: 'action-unsupported-control' });
+      check(await p.evaluate(() => document.getElementById('native').value === '2026-01-01' &&
+        !window.__fixtureLog.some(e => e.id === 'native') && window.__rayfinPulse.scope.generation === 1),
+      'rejected native type has unchanged value, no input and no armed scope');
+      const controls = ['text', 'email', 'number', 'password', 'search', 'tel', 'url', 'textarea', 'contenteditable'];
+      await p.evaluate(controls => {
+        for (const type of controls) {
+          const element = document.createElement(type === 'textarea' ? 'textarea' : type === 'contenteditable' ? 'div' : 'input');
+          element.id = `supported-${type}`;
+          if (type === 'contenteditable') element.contentEditable = 'true';
+          else if (type !== 'textarea') element.type = type;
+          document.body.append(element);
+        }
+      }, controls);
+      let generation = 1;
+      for (const type of controls) {
+        const value = type === 'number' ? '2' : 'probe';
+        const outcome = await performStep(p, { id: `type-${type}`, action: 'type', selector: `#supported-${type}`,
+          value, requiredVisuals: ['summary'] }, generation, Date.now() + 1000);
+        generation = outcome.generation;
+        check(await p.evaluate(id => window.__fixtureLog.some(e => e.id === id && e.trusted && e.type === 'input'),
+          `supported-${type}`), `trusted typing allowlist: ${type}`);
+      }
+      await ctx.close();
+    }
+    // Select waits for the requested option and inherited disabled state; it never arms while waiting.
+    {
+      const ctx = await browser.newContext(), p = await ctx.newPage();
+      await p.goto(fixture.url + '/late-options'); await p.waitForFunction(() => window.__rayfinPulse);
+      const outcome = await performStep(p, { id: 'choice', action: 'select', selector: '#choice', value: 'b',
+        requiredVisuals: ['summary'] }, 1, Date.now() + 1500);
+      check(await p.evaluate(start => window.__optionEnabledAt <= start &&
+        window.__fixtureLog.filter(e => e.id === 'choice').length === 2 &&
+        window.__fixtureLog.every(e => e.at >= window.__optionEnabledAt), outcome.startMs),
+      'delayed option dispatch and arming occur only after it becomes enabled');
+      await p.goto(fixture.url + '/disabled-group'); await p.waitForFunction(() => window.__rayfinPulse);
+      await assert.rejects(performStep(p, { id: 'choice', action: 'select', selector: '#choice', value: 'b',
+        requiredVisuals: ['summary'] }, 1, Date.now() + 150), { reason: 'action-failed' });
+      check(await p.evaluate(() => document.getElementById('choice').value === 'a' &&
+        window.__fixtureLog.length === 0 && window.__rayfinPulse.scope.generation === 1),
+      'disabled optgroup remains unchanged, undispatched and unarmed');
+      // Simulate a preparation evaluation queued until after the host race expires.
+      const real = await p.locator('#choice').elementHandle();
+      const queued = [];
+      const proxy = { evaluate: async (fn, args) => {
+        await new Promise(r => setTimeout(r, 200));
+        const result = await real.evaluate(fn, args); queued.push(result); return result;
+      }, dispose: async () => {} };
+      const delayedPage = { locator: () => ({ waitFor: async () => {}, elementHandle: async () => proxy }) };
+      await p.evaluate(() => document.querySelector('optgroup').disabled = false);
+      const started = Date.now();
+      await assert.rejects(performStep(delayedPage, { id: 'choice', action: 'select', selector: '#choice', value: 'b',
+        requiredVisuals: ['summary'] }, 1, started + 50), { reason: 'action-failed' });
+      check(Date.now() - started < 180, 'stalled preparation terminates at the existing step deadline');
+      await p.waitForTimeout(250);
+      check(queued[0]?.error === 'action-failed' && await p.evaluate(() =>
+        document.getElementById('choice').value === 'a' && window.__fixtureLog.length === 0 &&
+        window.__rayfinPulse.scope.generation === 1), 'late queued select evaluation cannot dispatch or arm');
+      await real.dispose();
+      await p.goto(fixture.url + '/locked'); await p.waitForFunction(() => window.__rayfinPulse);
+      await assert.rejects(performStep(p, { id: 'filter', action: 'click', selector: '#filter',
+        requiredVisuals: ['summary'] }, 1, Date.now() + 150), { reason: 'action-failed' });
+      await p.evaluate(() => document.getElementById('filter').disabled = false);
+      await p.locator('#filter').click();
+      check(await p.evaluate(() => window.__rayfinPulse.scope.generation === 1),
+        'expired listener cannot arm on a later trusted event');
+      await ctx.close();
+    }
     // Direct dispatch attribution: select is runner-dispatched, type is Playwright's trusted input; pre-dispatch app events never arm.
     {
       const ctx = await browser.newContext(), p = await ctx.newPage();
@@ -371,9 +486,12 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
         'auth', 'late-visible-gate', 'replacement-document', 'primer-failed', 'action-missing/ambiguous/not-observed',
         'unrelated-pre-dispatch', 'unrelated-select/type-same-control', 'locked/no-op-actions', 'direct-dispatch-attribution',
         'frame-visible-denied', 'frame-hidden-denied', 'frame-recover', 'frame-late-denied', 'late-fcp-frozen', 'near-deadline',
+        'frame-held-before-commit', 'frame-same-url-recovery', 'delayed-options', 'disabled-optgroup',
+        'trusted-type-allowlist', 'native-type-rejected-before-mutation', 'queued-preparation-deadline', 'expired-listener',
         'shell-then-large-visual', 'non-secure-http', 'reset-load', 'fail-late', 'mismatched-steps', 'large-suite-budget', 'stale', 'browser-only-fcp-anchor', 'no-paint', 'bin-aliases', 'launch-failure-recovery',
         'multi-file-compare', 'open-dashboard', 'nested-static', 'no-local-upload', 'mock-rum'] };
   } finally {
+    fixture.releaseHeld();
     await browser?.close();
     for (const s of [dashboard, nested, fixture]) if (s) await new Promise(r => s.server.close(r));
     await rm(dir, { recursive: true });
