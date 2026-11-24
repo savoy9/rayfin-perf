@@ -1,12 +1,38 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { resolve, join } from 'node:path';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { resolve, join, dirname, normalize, sep } from 'node:path';
+import { mkdtemp, writeFile, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 const exec = promisify(execFile);
+
+// Resolve the Rayfin static folder exactly as the manifest declares it (relative to the package root).
+async function manifestFolder(packageDir) {
+  const yml = await readFile(join(packageDir, 'rayfin', 'rayfin.yml'), 'utf8');
+  const field = name => yml.match(new RegExp(`^\\s+${name}:\\s*(.+)$`, 'm'))?.[1].trim();
+  return { folder: join(packageDir, field('folder')), indexDocument: field('indexDocument'), buildCommand: field('buildCommand') };
+}
+// A plain static host that mounts the folder under a nested path, like a hosted Rayfin app would.
+async function staticHost(folder, prefix) {
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json' };
+  const server = createServer(async (request, response) => {
+    const path = new URL(request.url, 'http://host').pathname;
+    if (!path.startsWith(prefix)) { response.writeHead(404); response.end(); return; }
+    const relative = path.slice(prefix.length) || 'index.html';
+    const file = normalize(join(folder, relative));
+    if (!file.startsWith(folder + sep)) { response.writeHead(403); response.end(); return; }
+    try {
+      const body = await readFile(file);
+      response.writeHead(200, { 'Content-Type': types[file.slice(file.lastIndexOf('.'))] ?? 'application/octet-stream' });
+      response.end(body);
+    } catch { response.writeHead(404); response.end(); }
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  return { server, url: `http://127.0.0.1:${server.address().port}${prefix}` };
+}
 
 export async function acceptance(consumer = resolve(import.meta.dirname, '..')) {
   const require = createRequire(join(consumer, 'package.json'));
@@ -18,137 +44,246 @@ export async function acceptance(consumer = resolve(import.meta.dirname, '..')) 
   const playwright = await load('playwright-core');
   const { chromium } = playwright.default ?? playwright;
   const { createPulse, createRum } = await load('@rayfin-pulse/sdk');
-  const cli = fileURLToPath(new URL('./cli.mjs', pathToFileURL(require.resolve('@rayfin-pulse/cli/runner'))));
-  const packageDir=fileURLToPath(new URL('.',pathToFileURL(cli)));
+  const packageDir = dirname(require.resolve('@rayfin-pulse/cli/runner'));
+  const workspace = consumer === resolve(import.meta.dirname, '..');
+  const binDir = join(consumer, 'node_modules', '.bin');
   const dir = await mkdtemp(join(tmpdir(), 'pulse-acceptance-'));
   const fixture = await startFixture();
   const browserChannel = process.platform === 'win32' ? 'msedge' : 'chromium';
   const config = {
-    url: fixture.url, reportId: 'report', appId: 'fixture', environment: 'test',
+    url: fixture.url, targetId: 'fixture-home', reportId: 'report', appId: 'fixture', environment: 'test',
     evidence: 'fixture', requiredVisuals: ['summary', 'trend'], runs: 2,
     timeoutMs: 2000, settleMs: 100, browserChannel,
-    steps: [{ id: 'filter', action: 'click', selector: '#filter', requiredVisuals: ['summary','trend'] }]
+    steps: [{ id: 'filter', action: 'click', selector: '#filter', requiredVisuals: ['summary', 'trend'] }]
   };
   let checks = 0;
   const check = (condition, message) => { assert.ok(condition, message); checks++; };
-  const call = (args, options = {}) => exec(process.execPath, [cli, ...args],
-    { cwd: dir, timeout: 45000, maxBuffer: 1024 * 1024, ...options });
-  let browser, dashboard;
+  // Invoke the installed npm bin aliases, not the underlying file.
+  const alias = (name, args, options = {}) => {
+    const opts = { cwd: dir, timeout: 60000, maxBuffer: 4 * 1024 * 1024, ...options };
+    return process.platform === 'win32' ?
+      exec(join(binDir, `${name}.cmd`), args, { ...opts, shell: true }) : exec(join(binDir, name), args, opts);
+  };
+  const runOne = (extra = {}) => run({ ...config, runs: 1, ...extra }).then(r => r.samples[0]);
+  let browser, dashboard, nested;
   try {
-    const sdkManifest=JSON.parse(await readFile(require.resolve('@rayfin-pulse/sdk').replace(/index\.js$/,'package.json'),'utf8'));
-    check(Object.keys(sdkManifest.dependencies??{}).length===0,'SDK has zero runtime dependencies');
-    const staticSchema=join(packageDir,'dashboard','schema.js');
-    try {
-      check((await readFile(staticSchema,'utf8'))===(await readFile(require.resolve('@rayfin-pulse/sdk/schema'),'utf8')),'Rayfin static schema parity');
-    } catch(error) {
-      // Workspace-only runs may precede prepack. Packaged consumers must include it.
-      if(consumer!==resolve(import.meta.dirname,'..'))throw error;
+    const sdkManifest = JSON.parse(await readFile(join(dirname(require.resolve('@rayfin-pulse/sdk')), 'package.json'), 'utf8'));
+    check(Object.keys(sdkManifest.dependencies ?? {}).length === 0, 'SDK has zero runtime dependencies');
+    const manifest = await manifestFolder(packageDir);
+    check(manifest.buildCommand === 'node build.mjs' && manifest.indexDocument === 'index.html', 'manifest declares build and index');
+    const index = await readFile(join(manifest.folder, manifest.indexDocument), 'utf8');
+    const referenced = [...index.matchAll(/(?:href|src)="([^"]+)"/g)].map(m => m[1]);
+    check(referenced.length >= 2 && referenced.every(r => r.startsWith('./')), 'dashboard assets are relative');
+    check(/http-equiv="Content-Security-Policy"[^>]*default-src 'none'/.test(index), 'static meta CSP');
+    const generated = ['schema.js', 'results.json'];
+    if (!workspace || await stat(join(manifest.folder, 'schema.js')).then(() => true, () => false)) {
+      for (const file of [...referenced.map(r => r.slice(2)), ...generated]) {
+        check(await stat(join(manifest.folder, file)).then(s => s.isFile(), () => false), `manifest asset ${file}`);
+      }
+      check((await readFile(join(manifest.folder, 'schema.js'), 'utf8')) ===
+        (await readFile(require.resolve('@rayfin-pulse/sdk/schema'), 'utf8')), 'Rayfin static schema parity');
+      check(JSON.parse(await readFile(join(manifest.folder, 'results.json'), 'utf8')).length === 0, 'static results empty');
     }
+
+    // Load capture, steps and pools.
     const cold = await run(config);
-    check(cold.samples.every(s=>s.status==='complete'), 'cold suite completes');
-    check(cold.samples.every(s=>s.steps[0].durationMs>0), 'post-load interaction duration');
-    check(cold.samples.every(s=>s.spans.some(span=>span.phase==='query-wait'&&span.endMs>span.startMs)), 'real duration spans');
-    const primed = await run({ ...config, profile:'primed', label:'primed', runs:1,
-      steps: [
-        {id:'choice',action:'select',selector:'#choice',value:'b',requiredVisuals:['summary','trend']},
-        {id:'entry',action:'type',selector:'#entry',value:'DO-NOT-EXPORT',requiredVisuals:['summary','trend']}
-      ] });
-    check(primed.samples[0].status==='complete'&&primed.samples[0].steps.length===2,'primed select/type');
-    const delayed = await run({...config,url:fixture.url+'/delayed',runs:1});
-    check(delayed.samples[0].status==='complete','early layout and delayed callbacks');
-    for (const [path,status,reason] of [
-      ['/auth','auth-required','auth-gate'], ['/redirect','auth-required','auth-gate'],
-      ['/wrong','failed','wrong-report'], ['/incomplete','incomplete','deadline'],
-      ['/wrong-cohort','failed','invalid-instrumentation'],
-      ['/stale','incomplete','step-deadline'], ['/reset','incomplete','step-deadline'],
-      ['/late-auth','auth-required','auth-gate']
+    check(cold.samples.every(s => s.status === 'complete' && s.reason === 'ready'), 'cold suite completes');
+    check(cold.samples.every(s => s.steps[0].durationMs > 0 && s.spans.filter(x => x.phase === 'interaction').length === 1), 'dispatch-scoped interaction');
+    check(cold.samples.every(s => s.spans.some(x => x.source === 'app' && x.phase === 'query-wait' && x.endMs > x.startMs)), 'app duration spans');
+    check(cold.samples.every(s => s.spans.some(x => x.source === 'browser')), 'browser spans segregated');
+    check(cold.samples.every(s => s.lcp.anchor === 'report-ready' && s.lcp.cutoffMs === s.lcp.anchorMs + 100 &&
+      (s.metrics.lcpMs === null || s.metrics.lcpMs <= s.lcp.cutoffMs)), 'instrumented LCP anchored at report-ready');
+    const primed = await run({ ...config, profile: 'primed', label: 'primed', runs: 1, steps: [
+      { id: 'choice', action: 'select', selector: '#choice', value: 'b', requiredVisuals: ['summary', 'trend'] },
+      { id: 'entry', action: 'type', selector: '#entry', value: 'DO-NOT-EXPORT', requiredVisuals: ['summary', 'trend'] }] });
+    check(primed.samples[0].status === 'complete' && primed.samples[0].steps.length === 2, 'primed select/type');
+    const etag = await runOne({ url: fixture.url + '/etag', profile: 'primed' });
+    check(etag.status === 'complete' && etag.documentCache === 'revalidated' && fixture.stats.revalidated >= 1, 'primed 304 revalidation is a final document');
+    const tabs = await runOne({ url: fixture.url + '/tabs', visualPool: ['summary', 'trend', 'detail'],
+      steps: [{ id: 'tab', action: 'click', selector: '#tab', requiredVisuals: ['detail'] }] });
+    check(tabs.status === 'complete' && tabs.steps[0].durationMs > 0, 'registered pool measures a visual absent at load');
+    check((await runOne({ url: fixture.url + '/delayed' })).status === 'complete', 'early layout and delayed callbacks');
+    check((await runOne({ url: fixture.url + '/hidden-frame' })).status === 'complete', 'hidden/zero-size frames are not the auth gate');
+    const late = await runOne({ url: fixture.url + '/late-lcp', steps: [], timeoutMs: 2500 });
+    check(late.status === 'complete' && late.metrics.lcpMs <= late.lcp.cutoffMs && late.metrics.lcpMs < 800, 'late LCP candidate after cutoff excluded');
+
+    // Fail-closed matrix.
+    const short = { timeoutMs: 900 };
+    for (const [name, extra, status, reason] of [
+      ['auth', { url: fixture.url + '/auth' }, 'auth-required', 'auth-gate'],
+      ['redirect', { url: fixture.url + '/redirect' }, 'auth-required', 'auth-gate'],
+      ['late-auth', { url: fixture.url + '/late-auth' }, 'auth-required', 'auth-gate'],
+      ['late-visible', { url: fixture.url + '/late-visible' }, 'auth-required', 'auth-gate'],
+      ['primed-auth', { url: fixture.url + '/auth', profile: 'primed' }, 'auth-required', 'auth-gate'],
+      ['wrong', { url: fixture.url + '/wrong' }, 'failed', 'wrong-report'],
+      ['replace', { url: fixture.url + '/replace' }, 'failed', 'wrong-document'],
+      ['expected', { expectedUrl: fixture.url + '/different' }, 'failed', 'wrong-document'],
+      ['cohort', { url: fixture.url + '/wrong-cohort' }, 'failed', 'invalid-instrumentation'],
+      ['primer', { url: fixture.url + '/wrong', profile: 'primed' }, 'failed', 'primer-failed'],
+      ['ambiguous', { steps: [{ id: 'amb', action: 'click', selector: 'button', requiredVisuals: ['summary'] }] }, 'failed', 'action-target-ambiguous'],
+      ['missing', { steps: [{ id: 'miss', action: 'click', selector: '#missing', requiredVisuals: ['summary'], timeoutMs: 500 }] }, 'failed', 'action-target-missing'],
+      ['swallowed', { steps: [{ id: 'sw', action: 'click', selector: '#swallow', requiredVisuals: ['summary'] }] }, 'failed', 'action-not-observed'],
+      ['incomplete', { url: fixture.url + '/incomplete', ...short }, 'incomplete', 'deadline'],
+      ['stale', { url: fixture.url + '/stale', ...short }, 'incomplete', 'step-deadline'],
+      ['reset', { url: fixture.url + '/reset', ...short }, 'incomplete', 'step-deadline'],
+      ['unrelated', { url: fixture.url + '/unrelated', timeoutMs: 1500 }, 'incomplete', 'step-deadline']
     ]) {
-      const captured=await run({...config,url:fixture.url+path,runs:1,timeoutMs:800});
-      const s=captured.samples[0];
-      check(s.status===status&&s.reason===reason,`fail closed ${path}: ${s.status}/${s.reason}`);
-      check(s.metrics.reportReadyMs===null,`no readiness ${path}`);
-      if(status==='auth-required'||reason==='wrong-report')check(Object.values(s.metrics).every(n=>n===null)&&!s.spans.length,`scrubbed ${path}`);
+      const s = await runOne(extra);
+      check(s.status === status && s.reason === reason, `fail closed ${name}: ${s.status}/${s.reason}`);
+      check(s.metrics.reportReadyMs === null && s.steps.every(x => x.durationMs === null), `no readiness ${name}`);
+      if (['auth-required', 'failed'].includes(status)) {
+        check(Object.values(s.metrics).every(n => n === null) && !s.spans.length && s.lcp.state === 'not-observed' &&
+          s.documentCache === 'unknown', `scrubbed ${name}`);
+      }
     }
-    const wrongDocument=await run({...config,expectedUrl:fixture.url+'/different',runs:1});
-    check(wrongDocument.samples[0].reason==='wrong-document','exact document gate');
-    const output=join(dir,'browser.json');
-    await call(['bench',fixture.url+'/browser?token=DO-NOT-EXPORT','--runs','1','--channel',browserChannel,'--out',output]);
-    const bench=validateResult(JSON.parse(await readFile(output,'utf8')));
-    check(bench.samples[0].status==='not-instrumented'&&bench.samples[0].metrics.reportReadyMs===null,'honest browser-only');
-    const serialized=JSON.stringify([cold,primed,bench]);
-    check(!serialized.includes('DO-NOT-EXPORT')&&!serialized.includes(fixture.url)&&!serialized.includes('selector'),'safe artifact shape');
-    await call(['init']);
-    check((await readFile(join(dir,'scenario.json'),'utf8')).includes('requiredVisuals'),'init scenario');
-    const scenarioFile=join(dir,'run.json');
-    await writeFile(scenarioFile,JSON.stringify({...config,runs:1}));
-    await call(['run',scenarioFile,'--out',join(dir,'run-output.json')]);
-    check(JSON.parse(await readFile(join(dir,'run-output.json'),'utf8')).samples[0].status==='complete','CLI run packaged');
-    for(const args of [['--help'],['compare','--help'],['run','--help']]){
-      check((await call(args)).stdout.includes('Rayfin Pulse beta'),'command help');
+
+    // Browser-only LCP is anchored at FCP so delayed paint does not consume the window.
+    const latePaint = await runOne({ url: fixture.url + '/late-paint', requiredVisuals: [], steps: [], targetId: null });
+    check(latePaint.status === 'not-instrumented' && latePaint.lcp.anchor === 'fcp' && latePaint.lcp.state === 'settled' &&
+      latePaint.metrics.fcpMs >= 300, 'browser-only LCP anchored at FCP after delayed paint');
+    const noPaint = await runOne({ url: fixture.url + '/no-paint', requiredVisuals: [], steps: [], targetId: null, timeoutMs: 600 });
+    check(noPaint.status === 'incomplete' && noPaint.reason === 'no-paint' && noPaint.metrics.lcpMs === null, 'no-paint is incomplete');
+
+    // Installed bin aliases.
+    for (const name of ['pulse', 'rayfin-pulse']) {
+      const { stdout } = await alias(name, ['--help']);
+      check(stdout.includes('Rayfin Pulse beta') && stdout.includes('pulse compare'), `${name} alias help`);
     }
-    const started=Date.now();
-    await assert.rejects(call(['bench',fixture.url,'--out',output,'--channel','chromium']),error=>
-      error.code===1&&error.stderr.includes('EEXIST'));
-    check(Date.now()-started<3000,'collision preflight before browser launch');
-    const base=join(dir,'base.json'),candidate=join(dir,'candidate.json'),third=join(dir,'third.json');
-    const partial=structuredClone(cold);partial.label='partial';partial.samples[1].lcp.state='deadline';
-    await writeFile(base,JSON.stringify(cold));await writeFile(candidate,JSON.stringify(partial));await writeFile(third,JSON.stringify(primed));
-    const expected=compare([cold,partial,primed]);
-    const compared=JSON.parse((await call(['compare',base,candidate,third,'--format','json'])).stdout);
-    check(JSON.stringify(compared)===JSON.stringify(expected),'multi-file CLI parity');
-    check((await call(['compare',base,candidate,'--format','markdown'])).stdout.includes('incompatible-lcp-coverage'),'markdown coverage guard');
-    const window=structuredClone(cold);
-    window.conditions.settleMs=200;
-    window.samples.forEach(s=>{s.lcp.windowMs=200;s.lcp.observedUntilMs=Math.max(s.lcp.observedUntilMs,s.metrics.reportReadyMs+200);});
-    check(compare([cold,window])[0].metrics.lcpMs.reason==='incompatible-conditions','packaged incompatible LCP windows');
-    const cohort=structuredClone(cold);cohort.conditions.requiredVisuals=['summary'];
-    check(compare([cold,cohort])[0].metrics.reportReadyMs.reason==='incompatible-conditions','packaged incompatible cohort');
-    let uploads=0;
-    const passive=createPulse({reportId:'report',visualIds:['summary']});
-    check(await passive.flush()===undefined,'SDK passive by default');
-    const rum=createRum({enabled:true,sampleRate:1,appId:'fixture',environment:'test',routeIds:['home'],
-      onFlush:batch=>{uploads++;check(batch.events[0].id==='home','mock RUM transport');}});
-    rum.record({kind:'page',id:'home'});await rum.flush();
-    check(uploads===1,'explicit mock transport only');
-    dashboard=await openResults([cold,partial,primed]);
-    browser=await chromium.launch({headless:true,...(browserChannel==='chromium'?{}:{channel:browserChannel})});
-    const context=await browser.newContext();
-    const page=await context.newPage(), requests=[], errors=[];
-    page.on('request',r=>requests.push({url:r.url(),method:r.method()}));
-    page.on('pageerror',e=>errors.push(e.message));
+    await alias('pulse', ['init']);
+    const init = JSON.parse(await readFile(join(dir, 'scenario.json'), 'utf8'));
+    check(init.targetId === 'report-page' && init.requiredVisuals.length === 1, 'alias init writes scenario');
+    const output = join(dir, 'browser.json');
+    const benchRun = await alias('rayfin-pulse', ['bench', `${fixture.url}/browser?token=DO-NOT-EXPORT`, '--runs', '1',
+      '--channel', browserChannel, '--out', output]);
+    const bench = validateResult(JSON.parse(await readFile(output, 'utf8')));
+    check(JSON.parse(benchRun.stdout).status === 'captured' && JSON.parse(benchRun.stdout).readyRate === null, 'alias bench prints honest status');
+    check(bench.conditions.mode === 'browser-only' && bench.conditions.targetId === null &&
+      bench.samples[0].status === 'not-instrumented' && bench.samples[0].metrics.reportReadyMs === null, 'honest browser-only');
+    const serialized = JSON.stringify([cold, primed, bench, tabs, etag]);
+    check(!serialized.includes('DO-NOT-EXPORT') && !serialized.includes(fixture.url) && !serialized.includes('127.0.0.1') &&
+      !serialized.includes('selector') && !serialized.includes('Synthetic'), 'safe artifact shape');
+    const scenarioFile = join(dir, 'run.json');
+    await writeFile(scenarioFile, JSON.stringify({ ...config, runs: 1 }));
+    await alias('pulse', ['run', scenarioFile, '--out', join(dir, 'run-output.json')]);
+    check(JSON.parse(await readFile(join(dir, 'run-output.json'), 'utf8')).samples[0].status === 'complete', 'alias run');
+    let started = Date.now();
+    await assert.rejects(alias('pulse', ['bench', fixture.url, '--out', output, '--channel', 'chromium']), e =>
+      e.code === 1 && e.stderr.includes('EEXIST'));
+    check(Date.now() - started < 5000, 'collision preflight before browser launch');
+    const before = (await readdir(dir)).sort();
+    await assert.rejects(alias('pulse', ['bench', fixture.url, '--out', join(dir, 'retry.json'),     '--channel', 'chromium'],
+          { env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: join(tmpdir(), `pulse-no-browsers-${process.pid}`) } }),
+    e => e.code === 1 && /browser-launch-failed|check-arguments/.test(e.stderr));
+    check(JSON.stringify((await readdir(dir)).sort()) === JSON.stringify(before), 'failed launch leaves no output or temp');
+
+    // Comparison parity: CLI JSON equals library; partial coverage, cohorts and targets block.
+    const base = join(dir, 'base.json'), candidate = join(dir, 'candidate.json'), third = join(dir, 'third.json');
+    const partial = structuredClone(cold); partial.label = 'partial';
+    partial.samples[1].support.lcp = false; partial.samples[1].lcp.state = 'unsupported'; partial.samples[1].metrics.lcpMs = null;
+    await writeFile(base, JSON.stringify(cold)); await writeFile(candidate, JSON.stringify(partial)); await writeFile(third, JSON.stringify(primed));
+    const expected = compare([cold, partial, primed]);
+    const compared = JSON.parse((await alias('rayfin-pulse', ['compare', base, candidate, third, '--format', 'json'])).stdout);
+    check(JSON.stringify(compared) === JSON.stringify(expected), 'multi-file CLI parity');
+    check(expected[0].steps.filter.deltaMs !== null && expected[1].blocker === 'incompatible-conditions', 'steps compared; different steps blocked');
+    const md = (await alias('pulse', ['compare', base, candidate, '--format', 'markdown'])).stdout;
+    check(md.includes('incompatible-lcp-coverage') && md.includes('step:filter'), 'markdown coverage guard and steps');
+    const cohort = structuredClone(cold); cohort.label = 'cohort'; cohort.conditions.requiredVisuals = ['summary'];
+    check(compare([cold, cohort])[0].metrics.reportReadyMs.reason === 'incompatible-conditions', 'incompatible cohort');
+    check(compare([bench, bench])[0].blocker === 'unidentified-target', 'bench default target blocks deltas');
+
+    let uploads = 0;
+    const passive = createPulse({ reportId: 'report', visualIds: ['summary'] });
+    check(await passive.flush() === undefined, 'SDK passive by default');
+    const rum = createRum({ enabled: true, sampleRate: 1, appId: 'fixture', environment: 'test', routeIds: ['home'],
+      onFlush: batch => { uploads++; check(batch.events[0].id === 'home', 'mock RUM transport'); } });
+    rum.record({ kind: 'page', id: 'home' }); await rum.flush();
+    check(uploads === 1, 'explicit mock transport only');
+
+    // Local dashboard (open) parity.
+    browser = await chromium.launch({ headless: true, ...(browserChannel === 'chromium' ? {} : { channel: browserChannel }) });
+    dashboard = await openResults([cold, partial, cohort]);
+    let context = await browser.newContext();
+    let page = await context.newPage(); const requests = [], errors = [];
+    page.on('request', r => requests.push({ url: r.url(), method: r.method() }));
+    page.on('pageerror', e => errors.push(e.message));
     await page.goto(dashboard.url);
     await page.locator('.cards').waitFor();
     await page.locator('select').first().selectOption('1');
-    check((await page.locator('#content').innerText()).includes('incompatible-lcp-coverage'),'dashboard comparator parity');
-    const reportCard=page.locator('.cards article').filter({has:page.locator('h3',{hasText:'reportReadyMs'})});
-    check((await reportCard.locator('strong').innerText())===`${summarize(partial).metrics.reportReadyMs.p50.toFixed(1)} ms`,'dashboard exact p50 parity');
+    let text = await page.locator('#content').innerText();
+    check(text.includes('incompatible-lcp-coverage'), 'dashboard comparator parity');
+    check(text.includes(`Statuses: complete ${partial.samples.length}`), 'dashboard status counts');
+    const stepRow = page.locator('table tr', { hasText: 'filter' }).first();
+    check((await stepRow.innerText()).includes(`${summarize(partial).steps.filter.p50.toFixed(1)} ms`), 'dashboard step summary parity');
+    const reportCard = page.locator('.cards article').filter({ has: page.locator('h3', { hasText: 'reportReadyMs' }) });
+    check((await reportCard.locator('strong').innerText()) === `${summarize(partial).metrics.reportReadyMs.p50.toFixed(1)} ms`, 'dashboard exact p50 parity');
+    await page.locator('select').first().selectOption('2');
+    text = await page.locator('#content').innerText();
+    check(text.includes('deltas are withheld') && !/\d+ points/.test(text) && !/Delta \d/.test(text), 'blocked comparison shows no completion/timing deltas');
+    await page.locator('select').first().selectOption('1');
     await context.setOffline(true);
     await page.locator('#trace').click();
-    check(await page.locator('.gantt rect.duration').count()>0,'offline duration Gantt');
-    check(await page.locator('.gantt rect.ghost').count()>0,'baseline ghost overlay');
-    const widths=await page.locator('.gantt rect.duration').evaluateAll(nodes=>nodes.map(n=>Number(n.getAttribute('width'))));
-    const ranked=partial.samples.map((s,i)=>[s.metrics.reportReadyMs,i]).sort((a,b)=>a[0]-b[0]);
-    const selectedTrace=partial.samples[ranked[Math.ceil(ranked.length/2)-1][1]];
-    const max=Math.max(1,...selectedTrace.spans.map(s=>s.endMs));
-    check(widths.length===selectedTrace.spans.length&&widths.every((w,i)=>
-      Math.abs(w-Math.max(.5,(selectedTrace.spans[i].endMs-selectedTrace.spans[i].startMs)/max*680))<.0001),
-    'Gantt widths equal actual durations on shared time scale');
-    await page.locator('#files').setInputFiles({name:'invalid.json',mimeType:'application/json',buffer:Buffer.from('{"schema":"alpha"}')});
-    await page.waitForFunction(()=>document.querySelector('#error').textContent.includes('Invalid'));
-    check((await page.locator('#error').innerText()).includes('Invalid'),'invalid import fails closed');
-    check(requests.every(r=>r.method==='GET'&&new URL(r.url).origin===dashboard.url),'local JSON mode has zero upload or external requests');
-    check(errors.length===0,'dashboard has no runtime errors');
+    check((await page.locator('#content').innerText()).includes('lower median of 2 report-ready samples'), 'accurate median label');
+    check(await page.locator('.gantt rect.ghost').count() > 0, 'baseline overlay');
+    const ranked = partial.samples.map((s, i) => [s.metrics.reportReadyMs, i]).sort((a, b) => a[0] - b[0]);
+    const chosen = partial.samples[ranked[Math.ceil(ranked.length / 2) - 1][1]];
+    const baseRanked = cold.samples.map((s, i) => [s.metrics.reportReadyMs, i]).sort((a, b) => a[0] - b[0]);
+    const ghost = cold.samples[baseRanked[Math.ceil(baseRanked.length / 2) - 1][1]];
+    const max = Math.max(1, ...[...chosen.spans, ...ghost.spans].map(s => s.endMs));
+    const widths = await page.locator('.gantt rect.duration').evaluateAll(n => n.map(x => Number(x.getAttribute('width'))));
+    check(widths.length === chosen.spans.length && widths.every((w, i) =>
+      Math.abs(w - Math.max(.5, (chosen.spans[i].endMs - chosen.spans[i].startMs) / max * 640)) < .0001),
+    'Gantt widths equal durations on a shared candidate/baseline scale');
+    const labels = await page.locator('.gantt text').evaluateAll(n => n.map(x => x.textContent));
+    check(labels.some(l => l.startsWith('browser /')) && labels.some(l => l.startsWith('app /')) &&
+      labels.some(l => l.startsWith('runner /')), 'Gantt lanes segregated by source');
+    await page.locator('#files').setInputFiles({ name: 'invalid.json', mimeType: 'application/json', buffer: Buffer.from('{"schema":"alpha"}') });
+    await page.waitForFunction(() => document.querySelector('#error').textContent.includes('Invalid'));
+    check(requests.every(r => r.method === 'GET' && new URL(r.url).origin === dashboard.url), 'open: zero upload or external requests');
+    check(errors.length === 0, 'open dashboard has no runtime errors');
     await context.close();
-    return { status:'passed',checks,browser:browser.version(),channel:browserChannel,
-      cases:['cold','primed','click-select-type','delayed','stale','auth','wrong-report','incomplete',
-        'browser-only','multi-file-compare','offline-dashboard','no-local-upload','mock-rum'] };
+
+    // Static Rayfin folder under a nested path, offline, with file import.
+    if (!workspace || await stat(join(manifest.folder, 'schema.js')).then(() => true, () => false)) {
+      nested = await staticHost(manifest.folder, '/nested/app/');
+      context = await browser.newContext();
+      page = await context.newPage(); const nestedRequests = [], nestedErrors = [];
+      page.on('request', r => nestedRequests.push({ url: r.url(), method: r.method() }));
+      page.on('pageerror', e => nestedErrors.push(e.message));
+      page.on('console', m => { if (m.type() === 'error') nestedErrors.push(m.text()); });
+      await page.goto(nested.url);
+      await page.waitForFunction(() => document.querySelector('#content').textContent.includes('Import one or more'));
+      await context.setOffline(true);
+      await page.locator('#files').setInputFiles([
+        { name: 'base.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(cold)) },
+        { name: 'partial.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(partial)) }]);
+      await page.locator('.cards').waitFor();
+      check((await page.locator('#content').innerText()).includes('Capture rate'), 'nested static import renders');
+      const prefix = new URL(nested.url);
+      check(nestedRequests.length >= 4 && nestedRequests.every(r => r.method === 'GET' && new URL(r.url).origin === prefix.origin &&
+        new URL(r.url).pathname.startsWith(prefix.pathname)), 'nested static: only same-folder GETs, no outbound');
+      check(nestedErrors.length === 0, `nested static has no errors ${nestedErrors.join(';')}`);
+      await context.close();
+    }
+
+    // Fixture CLI guard works through a real path.
+    const child = spawn(process.execPath, [join(packageDir, 'fixture.mjs')], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const line = await new Promise((resolveLine, reject) => {
+      child.stdout.once('data', d => resolveLine(String(d))); child.once('error', reject);
+      setTimeout(() => reject(new Error('fixture-no-output')), 10000);
+    }).finally(() => child.kill());
+    check(line.includes('Synthetic fixture: http://127.0.0.1:'), 'fixture entrypoint invokes main');
+
+    return { status: 'passed', checks, browser: browser.version(), channel: browserChannel, platform: process.platform,
+      cases: ['cold', 'primed', 'etag-304', 'click-select-type', 'pool-tab', 'delayed', 'hidden-frame', 'late-lcp',
+        'auth', 'late-visible-gate', 'replacement-document', 'primer-failed', 'action-missing/ambiguous/not-observed',
+        'unrelated-pre-dispatch', 'stale', 'browser-only-fcp-anchor', 'no-paint', 'bin-aliases', 'launch-failure-recovery',
+        'multi-file-compare', 'open-dashboard', 'nested-static', 'no-local-upload', 'mock-rum'] };
   } finally {
     await browser?.close();
-    if(dashboard)await new Promise(resolve=>dashboard.server.close(resolve));
-    await new Promise(resolve=>fixture.server.close(resolve));
-    await rm(dir,{recursive:true});
+    for (const s of [dashboard, nested, fixture]) if (s) await new Promise(r => s.server.close(r));
+    await rm(dir, { recursive: true });
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  console.log(JSON.stringify(await acceptance(process.env.PULSE_CONSUMER),null,2));
+  console.log(JSON.stringify(await acceptance(process.env.PULSE_CONSUMER), null, 2));
 }

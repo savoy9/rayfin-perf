@@ -1,11 +1,75 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+// Tenant-neutral synthetic report served on loopback only. Routes model the
+// fail-closed paths the runner must classify; no data or sign-in is real.
+const page = path => `<!doctype html><html><head><style>
+  .signed-out [data-rayfin-auth]{display:block!important}
+</style></head><body><h1>Tenant-neutral synthetic report</h1>
+  <div id="summary">Loading</div><div id="trend">Loading</div><div id="detail" hidden>Detail</div>
+  <div data-rayfin-auth="app" style="display:none">Synthetic sign-in gate</div>
+  <button id="filter"${path === '/unrelated' ? ' disabled' : ''}>Synthetic filter</button>
+  <button id="tab">Detail tab</button><button id="swallow">Swallowed</button>
+  <input id="entry"><select id="choice"><option>a</option><option>b</option></select>
+  ${path === '/hidden-frame' ? '<iframe src="/auth" style="display:none"></iframe><iframe src="/auth" width="0" height="0" style="border:0"></iframe>' : ''}
+  <script type="module">
+  import { createPulse } from '/sdk.js';
+  const path=location.pathname;
+  if(path==='/replace'&&!sessionStorage.getItem('replaced')){
+    sessionStorage.setItem('replaced','1');setTimeout(()=>location.reload(),60);
+  }
+  const pool=path==='/wrong-cohort'?['summary']:path==='/tabs'?['summary','trend','detail']:['summary','trend'];
+  let pulse=window.__rayfinPulse=createPulse({
+    reportId:path==='/wrong'?'other-report':'report',visualIds:pool,
+    initialVisuals:path==='/tabs'?['summary','trend']:pool,spanIds:['boot']
+  });
+  const first=pulse.scope;
+  pulse.startSpan('boot',first);
+  pulse.visualLayoutReady(first);
+  function render(token,delay=45,ids=path==='/wrong-cohort'?['summary']:['summary','trend']) {
+    pulse.visualLayoutReady(token);
+    for(const [i,id] of ids.entries()){
+      pulse.visualQueryStart(id,token);
+      setTimeout(()=>{
+        pulse.visualDataCommitted(id,token);
+        const e=document.getElementById(id);e.hidden=false;e.textContent='Synthetic value';
+        if(path!=='/incomplete'||id!=='trend')pulse.visualReady(id,token,e);
+      },delay+i*25);
+    }
+  }
+  render(first,path==='/delayed'?180:path==='/replace'?150:45);
+  setTimeout(()=>pulse.endSpan('boot',first),30);
+  if(path==='/unrelated'){
+    // Unrelated refresh completes while the control is not yet actionable.
+    setTimeout(()=>render(pulse.scope,10),250);
+    setTimeout(()=>{document.getElementById('filter').disabled=false;},450);
+  }
+  if(path==='/late-lcp')setTimeout(()=>{const d=document.createElement('p');d.style.fontSize='40px';d.textContent='Late large synthetic content '.repeat(60);document.body.append(d);},900);
+  window.addEventListener('pointerdown',e=>{if(e.target.id==='swallow')e.stopImmediatePropagation();},true);
+  function interact(){
+    if(path==='/unrelated')return;
+    if(path==='/reset')pulse=window.__rayfinPulse=createPulse({reportId:'report',visualIds:['summary','trend']});
+    const token=path==='/stale'?first:pulse.scope;
+    if(path==='/late-auth'){
+      const gate=document.createElement('div');gate.dataset.rayfinAuth='app';document.body.append(gate);
+    }
+    if(path==='/late-visible')document.body.classList.add('signed-out');
+    render(token,60);
+    setTimeout(()=>{pulse.visualDataCommitted('summary',first);pulse.visualReady('summary',first,document.getElementById('summary'));},100);
+  }
+  document.getElementById('filter').onclick=interact;
+  document.getElementById('swallow').onclick=interact;
+  document.getElementById('tab').onclick=()=>render(pulse.scope,40,['detail']);
+  document.getElementById('entry').oninput=interact;
+  document.getElementById('choice').onchange=interact;
+  </script></body></html>`;
 
 export async function startFixture() {
   const sdk = await readFile(new URL(import.meta.resolve('@rayfin-pulse/sdk')));
   const schema = await readFile(new URL(import.meta.resolve('@rayfin-pulse/sdk/schema')));
+  const stats = { revalidated: 0 };
   const server = createServer((request, response) => {
     const path = new URL(request.url, 'http://fixture').pathname;
     if (path === '/sdk.js' || path === '/schema.js') {
@@ -13,53 +77,32 @@ export async function startFixture() {
       response.end(path === '/sdk.js' ? sdk : schema); return;
     }
     if (path === '/redirect') { response.writeHead(302, { Location: '/auth' }); response.end(); return; }
-    response.writeHead(200, { 'Content-Type': 'text/html' });
+    if (path === '/etag') {
+      // Revalidation must be treated as a final document, distinct from redirects.
+      const headers = { ETag: '"synthetic-v1"', 'Cache-Control': 'no-cache', 'Content-Type': 'text/html' };
+      if (request.headers['if-none-match'] === '"synthetic-v1"') {
+        stats.revalidated++; response.writeHead(304, headers); response.end(); return;
+      }
+      response.writeHead(200, headers); response.end(page(path)); return;
+    }
+    response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
     if (path === '/auth') { response.end('<div data-rayfin-auth="app">Synthetic sign-in gate</div>'); return; }
     if (path === '/browser') { response.end('<h1>Uninstrumented fixture</h1>'); return; }
-    response.end(`<!doctype html><html><body><h1>Tenant-neutral synthetic report</h1>
-      <div id="summary">Loading</div><div id="trend">Loading</div>
-      <button id="filter">Synthetic filter</button><input id="entry"><select id="choice"><option>a</option><option>b</option></select>
-      <script type="module">
-      import { createPulse } from '/sdk.js';
-      const path=location.pathname;
-      let pulse=window.__rayfinPulse=createPulse({
-        reportId:path==='/wrong'?'other-report':'report',
-        visualIds:path==='/wrong-cohort'?['summary']:['summary','trend'],spanIds:['boot']
-      });
-      const first=pulse.scope;
-      pulse.startSpan('boot',first);
-      pulse.visualLayoutReady(first);
-      function render(token,delay=45) {
-        pulse.visualLayoutReady(token);
-        for(const [i,id] of (path==='/wrong-cohort'?['summary']:['summary','trend']).entries()){
-          pulse.visualQueryStart(id,token);
-          setTimeout(()=>{
-            pulse.visualDataCommitted(id,token);
-            document.getElementById(id).textContent='Synthetic value';
-            if(path!=='/incomplete'||id!=='trend')pulse.visualReady(id,token,document.getElementById(id));
-          },delay+i*25);
-        }
-      }
-      render(first,path==='/delayed'?180:45);
-      setTimeout(()=>pulse.endSpan('boot',first),30);
-      function interact(){
-        if(path==='/reset')pulse=window.__rayfinPulse=createPulse({reportId:'report',visualIds:['summary','trend']});
-        const token=path==='/stale'?first:pulse.scope;
-        if(path==='/late-auth'){
-          const gate=document.createElement('div');gate.dataset.rayfinAuth='app';document.body.append(gate);
-        }
-        render(token,60);
-        setTimeout(()=>{pulse.visualDataCommitted('summary',first);pulse.visualReady('summary',first,document.getElementById('summary'));},100);
-      }
-      document.getElementById('filter').onclick=interact;
-      document.getElementById('entry').oninput=interact;
-      document.getElementById('choice').onchange=interact;
-      </script></body></html>`);
+    if (path === '/late-paint') {
+      // Content paints after a long blocking script; the LCP window is anchored at FCP.
+      response.end('<script>const t=performance.now();while(performance.now()-t<300){}</script><h1>Late paint</h1>'); return;
+    }
+    if (path === '/no-paint') { response.end('<!doctype html><title>blank</title>'); return; }
+    response.end(page(path));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  return { server, url: `http://127.0.0.1:${server.address().port}` };
+  return { server, stats, url: `http://127.0.0.1:${server.address().port}` };
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+const invoked = () => {
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+};
+if (process.argv[1] && invoked()) {
   const { url } = await startFixture();
   console.log(`Synthetic fixture: ${url}`);
 }

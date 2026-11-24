@@ -1,32 +1,41 @@
-import { safeId, invariant } from './schema.js';
+import { safeId, invariant, MAX_IDS, MAX_SPAN_BUDGET, DEFAULT_SPAN_BUDGET } from './schema.js';
+
+const idList = value => Array.isArray(value) && value.every(safeId) && new Set(value).size === value.length;
 
 /**
- * All IDs must be registered opaque codes. Hooks require the exact scope token
- * captured when work starts; looking up the current token in a callback is unsafe.
+ * All IDs must be registered opaque codes. `visualIds` is the registered pool;
+ * `initialVisuals` is the load cohort and each interaction names its own cohort.
+ * Hooks require the exact scope token captured when work starts; looking up the
+ * current token in a callback is unsafe.
  */
-export function createPulse({ reportId, visualIds, spanIds = [], rum } = {}) {
-  invariant(safeId(reportId) && Array.isArray(visualIds) && visualIds.length <= 100 &&
-    visualIds.every(safeId) && new Set(visualIds).size === visualIds.length &&
-    Array.isArray(spanIds) && spanIds.length <= 100 && spanIds.every(safeId), 'invalid-sdk-config');
+export function createPulse({ reportId, visualIds, initialVisuals = visualIds, spanIds = [],
+  maxSpans = DEFAULT_SPAN_BUDGET, rum } = {}) {
+  invariant(safeId(reportId) && idList(visualIds) && idList(spanIds) &&
+    visualIds.length + spanIds.length <= MAX_IDS && !spanIds.some(id => visualIds.includes(id)) &&
+    idList(initialVisuals) && initialVisuals.length && initialVisuals.every(id => visualIds.includes(id)) &&
+    Number.isInteger(maxSpans) && maxSpans >= 1 && maxSpans <= MAX_SPAN_BUDGET, 'invalid-sdk-config');
   const now = () => performance.now();
-  let generation = 0, current, spans = [], disposed = false;
+  let generation = 0, current, spans = [], dropped = 0, rumErrors = 0, disposed = false;
   const allowed = new Set(visualIds), custom = new Set(spanIds), pending = new Map();
-  const rumClient = rum ? createRum({ ...rum, spanIds: [...visualIds, ...spanIds] }) : null;
-  const begin = (stepId = null, requiredVisuals = visualIds) => {
-    invariant(!disposed && (stepId === null || safeId(stepId)) && Array.isArray(requiredVisuals) &&
-      requiredVisuals.length <= 100 && new Set(requiredVisuals).size === requiredVisuals.length &&
-      requiredVisuals.every(id => allowed.has(id)), 'invalid-scope');
+  // A caller-supplied client (for example a mock transport) is used as-is.
+  const rumClient = !rum ? null : typeof rum.record === 'function' ? rum :
+    createRum({ ...rum, spanIds: [...visualIds, ...spanIds] });
+  const begin = (stepId = null, requiredVisuals = initialVisuals) => {
+    invariant(!disposed && (stepId === null || safeId(stepId)) && idList(requiredVisuals) &&
+      requiredVisuals.length && requiredVisuals.every(id => allowed.has(id)), 'invalid-scope');
     pending.clear();
     const token = Object.freeze({ generation: ++generation, stepId });
     current = { token, startMs: now(), layoutMs: null, requiredVisuals: [...requiredVisuals], visuals: Object.create(null) };
     return token;
   };
   const valid = token => !disposed && token === current.token;
+  // Storage is bounded without throwing into app callbacks; RUM is recorded independently.
   const emit = (id, phase, startMs, endMs) => {
-    if (spans.length >= 2000) throw new Error('span-limit');
-    const span = { id, phase, stepId: current.token.stepId, startMs, endMs };
-    spans.push(span);
-    rumClient?.record({ kind: 'span', id, phase, durationMs: endMs - startMs });
+    if (spans.length < maxSpans) {
+      spans.push({ id, phase, generation: current.token.generation, stepId: current.token.stepId, startMs, endMs });
+    } else dropped++;
+    try { rumClient?.record({ kind: 'span', id, phase, durationMs: endMs - startMs }); }
+    catch { rumErrors++; }
   };
   const visual = (id, token) => {
     invariant(allowed.has(id), 'unregistered-visual');
@@ -65,7 +74,7 @@ export function createPulse({ reportId, visualIds, spanIds = [], rum } = {}) {
       }));
       return true;
     },
-    visualFailed(id, token) { const v = visual(id, token); if (v) v.failed = true; },
+    visualFailed(id, token) { const v = visual(id, token); if (!v) return false; v.failed = true; return true; },
     startSpan(id, token) {
       invariant(custom.has(id), 'unregistered-span');
       if (!valid(token) || pending.has(id)) return false;
@@ -80,14 +89,14 @@ export function createPulse({ reportId, visualIds, spanIds = [], rum } = {}) {
       return true;
     },
     snapshot() {
-      return structuredClone({ reportId, generation: current.token.generation, stepId: current.token.stepId,
+      return structuredClone({ reportId, visualIds, generation: current.token.generation, stepId: current.token.stepId,
         startMs: current.startMs, layoutMs: current.layoutMs, requiredVisuals: current.requiredVisuals,
-        visuals: current.visuals, spans });
+        visuals: current.visuals, spans, droppedSpans: dropped, rumErrors });
     },
-    flush: () => rumClient?.flush(),
+    flush: () => rumClient?.flush?.(),
     recordPage: id => rumClient?.record({ kind: 'page', id }) ?? false,
     recordUsage: id => rumClient?.record({ kind: 'usage', id }) ?? false,
-    dispose() { disposed = true; rumClient?.dispose(); }
+    dispose() { disposed = true; rumClient?.dispose?.(); }
   };
   return Object.freeze(api);
 }

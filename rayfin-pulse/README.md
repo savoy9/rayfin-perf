@@ -30,7 +30,10 @@ its billing and dispatch guardrails.
 in a clean consumer (`npm install <sdk.tgz> <cli.tgz> <fabric.tgz>`). No publication
 is needed or performed. The packaged gate installs exactly those tarballs,
 checks their SHA-256 digests before and after the consumer run, and exercises the
-installed binaries, modules, fixture and dashboard.
+installed binaries (both `pulse` and `rayfin-pulse` via `node_modules/.bin`), modules,
+fixture and dashboard. Locally verified on Windows only (npm `.cmd` shims); the
+POSIX symlink path is covered by design (`bin.mjs` always calls `cli()`) but
+remains unverified until the manual hosted Ubuntu gate is run.
 
 ```powershell
 pulse init
@@ -46,10 +49,16 @@ null, status is `not-instrumented`, and completion is not claimed. Use `run` to
 declare the report and cohort. Supported channels: `msedge`, `chrome`, `chromium`
 (default Playwright-managed Chromium). No browser is silently downloaded.
 
-Outputs are reserved exclusively **before launching a browser**. Existing files,
-missing parent directories and non-writable paths fail immediately. A capture
-failure can leave an empty reserved file; it is not a valid result. No existing
-file is overwritten. Exit codes: `0` captured or utility success, `1` invalid
+Outputs are checked **before launching a browser**: existing files, missing
+parent directories and non-writable paths fail immediately. Results are written
+to an exclusive hidden `.<name>.<random>.partial` file in the same directory and
+then linked/copied to the final name without overwriting; on any failure
+(including `browser-launch-failed`) the temp file is removed and the destination
+is never created, so the same command can be retried. Concurrent or user files at
+the destination are never overwritten. `browser-launch-failed` prints install and
+`--channel` guidance without echoing browser errors. `pulse` and `rayfin-pulse`
+are installed through `bin.mjs`, which calls the exported `cli()` entrypoint (no
+`import.meta`/argv self-detection, so POSIX npm symlinks invoke it). Exit codes: `0` captured or utility success, `1` invalid
 input/setup, `2` captured suite with incomplete/gated/failed samples. CLI errors
 use sanitized codes; browser errors, URLs and local paths are never echoed.
 
@@ -60,8 +69,10 @@ import { createPulse } from '@rayfin-pulse/sdk';
 
 const pulse = window.__rayfinPulse = createPulse({
   reportId: 'sales-report',
-  visualIds: ['summary', 'trend'],
-  spanIds: ['boot']
+  visualIds: ['summary', 'trend', 'detail'], // registered pool
+  initialVisuals: ['summary', 'trend'],        // load cohort (default: whole pool)
+  spanIds: ['boot'],
+  maxSpans: 2000                                  // excess spans are dropped and counted
 });
 const scope = pulse.scope; // Capture before launching this generation's work.
 pulse.startSpan('boot', scope);
@@ -84,8 +95,16 @@ throwing. `visualFailed(id, scope)` fails the sample. SDK calls on unregistered
 IDs throw; stale tokens return false or are ignored. Snapshot copies never
 expose DOM nodes or payload data.
 
-On each declared interaction the runner calls `beginInteraction(step.id,
-step.requiredVisuals)` before the action. The app event handler captures
+Visual and custom-span IDs are disjoint and together limited to 100. Span
+storage is bounded by `maxSpans`; excess spans are dropped and reported as
+`droppedSpans` rather than throwing into app callbacks. A caller-supplied RUM
+client is used as-is and a throwing RUM client only increments `rumErrors`.
+
+For each declared interaction the runner arms `beginInteraction(step.id,
+step.requiredVisuals)` inside the page **at input dispatch** (trusted
+`pointerdown` for click; `input` for select/type), not while Playwright waits
+for actionability, so unrelated refreshes before dispatch cannot satisfy the
+step. A step's cohort may name pool visuals absent at load (for example a tab). The app event handler captures
 `pulse.scope` once before starting its new async work, then uses that token for
 **all** callbacks and calls `visualLayoutReady(scope)` for the generation.
 Never read the latest scope inside a delayed completion callback: that would
@@ -99,7 +118,9 @@ cannot satisfy readiness.
   "appId": "app",
   "environment": "test",
   "label": "baseline",
+  "targetId": "sales-page",
   "reportId": "sales-report",
+  "visualPool": ["summary", "trend", "detail"],
   "requiredVisuals": ["summary", "trend"],
   "profile": "cold",
   "runs": 5,
@@ -119,10 +140,23 @@ cannot satisfy readiness.
 
 `select` uses `value` with `selectOption`; `type` uses `value` with `fill` (one
 input event, not character-by-character typing). Each step must declare a
-nonempty subset of initial required visuals. Up to 20 steps / 100 visuals /
+nonempty subset of `visualPool` (default: `requiredVisuals`). Optional
+`targetId` is a reviewed safe code naming the target; it is never derived from
+the URL, and comparisons of unidentified targets withhold deltas. `spanBudget`
+(default 2000, at least 8 + steps, max 5000) is shared by browser, app and
+interaction spans; lower-priority spans are dropped and counted in
+`truncatedSpans`. Missing, ambiguous or failed actions are `failed` with
+`action-target-missing`, `action-target-ambiguous`, `action-failed`, or
+`action-not-observed` (dispatch produced no new generation) and are distinct from
+slow readiness (`step-deadline`). Step deadlines bound the whole attempt
+including locator resolution. Up to 20 steps / 100 visuals /
 30 samples; a sample's page and context are always closed. Cold means a fresh
 nonpersistent context per sample. Primed means a discarded successful load in
-that same context before measurement; service workers remain blocked. Neither
+that same context before measurement; service workers remain blocked. A primer
+that does not reach readiness fails the sample (`primer-failed`) with no
+timings. Primed samples record `documentCache` (`network`, `revalidated` when
+the navigation transferred only headers for a cached body, e.g. a 304 ETag
+revalidation, or `unknown`); this is a browser-observed hint only. Neither
 profile asserts server/engine-cache state. Step deadlines include action time.
 The optional arbitrary-JS escape hatch is not shipped in this local candidate.
 
@@ -132,7 +166,11 @@ navigation, configured `auth.urlPrefix` navigation, HTTP 401/403 or visible
 `[data-rayfin-auth]` markers suppress all timings; do not time sign-in. Add
 application-specific selectors/prefixes for other supported sign-in flows.
 This is not a universal authentication detector. Unverifiable frame/capture
-errors fail rather than accepting a ready sample. Authentication setup and
+errors fail rather than accepting a ready sample. Each capture is bound to the
+verified main-frame document; a replaced document fails with `wrong-document`.
+A visible gate that appears at any time during the sample is latched and
+re-checked before acceptance; hidden or background frames are not treated as the
+main auth gate. Auth/failed samples carry no timings or spans. Authentication setup and
 account renewal remain human-owned; no delegated-auth qualification is claimed.
 
 ## Data and comparison semantics
@@ -153,14 +191,32 @@ observational, never causal. Compare withholds deltas for differing recorded
 conditions and incomplete metric coverage. Any partially settled LCP suite,
 unsupported LCP, missing LCP sample or differing observation-window policy
 withholds LCP deltas, avoiding fastest-survivor comparisons. Readiness is never
-substituted with LCP. LCP observation stops before declared input; it is a
-pre-interaction window, not navigation-lifetime LCP. Browser-only observation
-uses the fixed post-navigation settling window, not report readiness.
+substituted with LCP and LCP never marks a sample ready. LCP uses a browser-clock
+anchor: FCP for browser-only and report-ready for instrumented runs. Its cutoff
+is `anchorMs + settleMs`; all candidate entries are retained and those after
+the cutoff are excluded, so a slow poll or delayed render cannot extend the
+window. `settled` requires observation through the cutoff; no FCP is
+`no-paint`/`paint-unsupported` (incomplete). LCP observation stops before
+declared input; it is not navigation-lifetime LCP.
+
+Statuses map one-to-one from reasons (`complete`, `not-instrumented`,
+`incomplete`, `auth-required`, `failed`); contradictory status/reason/timing/span
+combinations are rejected while honest incomplete samples remain valid.
+Summaries report `captureRate` (any timing captured, including browser-only)
+separately from `readyRate` (report-ready), plus status and reason counts and
+per-step p50/p95 with coverage. Cohorts are canonicalized (sorted); steps keep
+order. Comparison is blocked (`unidentified-target`, `incompatible-conditions`)
+for unidentified targets or different browser channel/version, step
+action/deadline or cohorts; blocked comparisons show no completion or timing
+deltas.
 
 The dashboard uses these same comparison functions. Overview shows coverage,
-individual-sample distributions and completion; Gantt auto-selects the median
-readiness sample, uses actual start/end durations, and optionally overlays the
-baseline median as outlined bars. Unsupported Navigation/Paint/LCP/Long
+individual-sample distributions and completion; Gantt auto-selects the lower median
+report-ready sample (or labels a first-sample fallback), uses actual start/end
+durations on one scale shared with the baseline, and overlays the baseline as
+outlined bars. Lanes are keyed by source (browser/app/runner), step, ID, phase
+and occurrence; repeated or baseline-only intervals get their own labelled lane.
+Step-period Long Task/LoAF intervals are tagged with the step, not load. Unsupported Navigation/Paint/LCP/Long
 Tasks/LoAF tracks are explicit. `request-to-response` is not isolated backend
 time; `navigation-to-layout` includes framework/bootstrap/auth resume only as
 an observed aggregate. No critical-path highlight is claimed without causal
@@ -171,7 +227,11 @@ unavailable pending Track 2.
 ## Offline Rayfin dashboard and server boundary
 
 One dashboard app is shipped under the CLI's `dashboard/` with a Rayfin static
-app manifest. `npm pack` builds its local schema asset and empty results asset.
+app manifest. `npm pack --ignore-scripts=false` runs `prepack` to build the local schema
+asset and empty results asset; `rayfin/rayfin.yml` declares that
+`buildCommand` and the package-relative `dashboard` folder. All app assets are
+relative (`./app.js`, `./style.css`, `./schema.js`, `./results.json`) with a
+static meta CSP, so the folder works under a nested static path.
 It requires no shared storage or connector. `pulse open` serves only fixed
 bundled assets and validated, preloaded result objects, bound to `127.0.0.1` on
 an OS-selected port; it does not serve the filesystem. Host/Origin/fetch-site

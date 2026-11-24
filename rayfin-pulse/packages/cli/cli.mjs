@@ -1,9 +1,8 @@
-#!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { readFile, open, access, stat } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { readFile, open, stat, link, copyFile, unlink } from 'node:fs/promises';
+import { dirname, resolve, basename, join } from 'node:path';
 import { constants } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { randomBytes } from 'node:crypto';
 import { compare, summarize, invariant } from '@rayfin-pulse/sdk/schema';
 import { scenario } from './scenario.mjs';
 import { run } from './runner.mjs';
@@ -11,42 +10,87 @@ import { openResults, readResults } from './server.mjs';
 
 const help = `Rayfin Pulse beta (measurement only)
   pulse init
-  pulse bench <url> [--out file] [--runs 1..30] [--label safe-id] [--channel msedge|chrome|chromium]
+  pulse bench <url> [--target-id safe-id] [--out file] [--runs 1..30] [--label safe-id] [--channel msedge|chrome|chromium]
   pulse run [scenario.json] [--out file] [--label safe-id] [--channel msedge|chrome|chromium]
   pulse compare <base.json> <candidate.json> [more...] [--format json|markdown|text]
   pulse open [files...]
-No upload, proxy, sign-in automation or budget enforcement. Fabric is gated.
+bench without --target-id is never comparable. No upload, proxy, sign-in automation or budget enforcement.
+Fabric is gated.
 `;
+export const guidance = {
+  'browser-launch-failed': 'Browser launch failed. Install Microsoft Edge or Google Chrome and pass --channel msedge|chrome, ' +
+    'or install Playwright Chromium (npx playwright-core install chromium) and pass --channel chromium. No output was written.',
+  EEXIST: 'Output file already exists; choose a new --out path. Existing files are never overwritten.',
+  ENOENT: 'An input file or the output directory does not exist.'
+};
+/**
+ * Preflight before any browser work: the final path must be absent and its directory
+ * writable. Capture is written to a private temp file and published with an exclusive
+ * link/copy, so a failed run leaves nothing behind and a retry never overwrites.
+ */
 export async function preflightOutput(file) {
-  // Reserve before any browser work; retain exclusive creation to close races.
-  await access(dirname(resolve(file)), constants.W_OK);
-  return open(file, 'wx', 0o600);
+  const target = resolve(file);
+  const exists = await stat(target).then(() => true, error => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+  if (exists) throw Object.assign(new Error('output-exists'), { code: 'EEXIST' });
+  const temp = join(dirname(target), `.${basename(target)}.${randomBytes(6).toString('hex')}.partial`);
+  const handle = await open(temp, 'wx', 0o600);
+  let closed = false;
+  const close = async () => { if (!closed) { closed = true; await handle.close(); } };
+  return {
+    async commit(text) {
+      try {
+        await handle.writeFile(text);
+        await close();
+        try { await link(temp, target); }
+        catch (error) {
+          if (error.code === 'EEXIST') throw error;
+          await copyFile(temp, target, constants.COPYFILE_EXCL);
+        }
+      } finally { await close(); await unlink(temp).catch(() => {}); }
+    },
+    async abort() { await close(); await unlink(temp).catch(() => {}); }
+  };
 }
 const escape = value => String(value).replace(/[|<>\\`]/g, c => `&#${c.charCodeAt(0)};`);
+const pct = n => n === null ? 'n/a' : `${(n * 100).toFixed(0)}%`;
+const counts = o => Object.entries(o).map(([k, v]) => `${k}=${v}`).join(', ') || 'none';
+const table = rows => [
+  '| Measure | Base p50 | Candidate p50 | Delta ms | Coverage | Reason |',
+  '|---|---:|---:|---:|---|---|',
+  ...rows.map(([name, m]) => `| ${escape(name)} | ${m.baseline.p50 ?? 'n/a'} | ${m.candidate.p50 ?? 'n/a'} | ` +
+    `${m.deltaMs ?? 'n/a'} | ${m.baseline.count} / ${m.candidate.count} | ${escape(m.reason ?? 'full')} |`)
+];
 export function formatComparison(comparisons, format) {
   if (format === 'json') return JSON.stringify(comparisons, null, 2);
   return comparisons.map(c => [
     `${c.baseline} -> ${c.candidate}`,
-    c.differences.length ? `Different conditions: ${c.differences.join(', ')}; deltas withheld.` : 'Same recorded conditions; observational, not causal.',
-    `Completion: ${c.completionRate.baseline * 100}% -> ${c.completionRate.candidate * 100}%`,
-    '| Metric | Base p50 | Candidate p50 | Delta ms | Coverage / reason |',
-    '|---|---:|---:|---:|---|',
-    ...Object.entries(c.metrics).map(([name, m]) =>
-      `| ${name} | ${m.baseline.p50 ?? 'n/a'} | ${m.candidate.p50 ?? 'n/a'} | ${m.deltaMs ?? 'n/a'} | ${escape(m.reason ?? 'full')} |`)
+    c.blocker === 'unidentified-target' ? 'Target not identified (bench default); deltas withheld.' :
+      c.blocker ? `Different conditions: ${c.differences.join(', ')}; deltas withheld.` :
+        'Same recorded conditions; observational, not causal.',
+    `Capture: ${pct(c.captureRate.baseline)} -> ${pct(c.captureRate.candidate)}` +
+      (c.captureRate.deltaPoints === null ? '' : ` (${c.captureRate.deltaPoints.toFixed(0)} points)`),
+    `Report ready: ${pct(c.readyRate.baseline)} -> ${pct(c.readyRate.candidate)}` +
+      (c.readyRate.deltaPoints === null ? '' : ` (${c.readyRate.deltaPoints.toFixed(0)} points)`),
+    `Statuses: ${escape(counts(c.statusCounts.baseline))} -> ${escape(counts(c.statusCounts.candidate))}`,
+    `Reasons: ${escape(counts(c.reasonCounts.baseline))} -> ${escape(counts(c.reasonCounts.candidate))}`,
+    ...table([...Object.entries(c.metrics), ...Object.entries(c.steps).map(([id, m]) => [`step:${id}`, m])])
   ].join('\n')).join('\n\n');
 }
 export async function main(args = process.argv.slice(2)) {
   const [command, ...rest] = args;
   const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: {
     help: { type: 'boolean' }, out: { type: 'string' }, format: { type: 'string' },
-    runs: { type: 'string' }, label: { type: 'string' }, channel: { type: 'string' }
+    runs: { type: 'string' }, label: { type: 'string' }, channel: { type: 'string' }, 'target-id': { type: 'string' }
   } });
   if (!command || command === '--help' || values.help) { console.log(help); return; }
   if (command === 'init') {
     invariant(!positionals.length, 'unexpected-arguments');
     const handle = await open('scenario.json', 'wx', 0o600);
-    try { await handle.writeFile(JSON.stringify({ url: 'http://127.0.0.1:5173', appId: 'app',
-      reportId: 'report', requiredVisuals: ['summary'], runs: 5, profile: 'cold', steps: [] }, null, 2)); }
+    try { await handle.writeFile(JSON.stringify({ url: 'http://127.0.0.1:5173', targetId: 'report-page', appId: 'app',
+      reportId: 'report', visualPool: ['summary'], requiredVisuals: ['summary'], runs: 5, profile: 'cold', steps: [] }, null, 2)); }
     finally { await handle.close(); }
     console.log("Created scenario.json. In your app:\nimport { createPulse } from '@rayfin-pulse/sdk';\nconst pulse = window.__rayfinPulse = createPulse({ reportId: 'report', visualIds: ['summary'] });\nconst scope = pulse.scope; // capture before async work\npulse.visualLayoutReady(scope);\npulse.visualQueryStart('summary', scope);\n// after data commit:\npulse.visualDataCommitted('summary', scope);\npulse.visualReady('summary', scope, element);");
     return;
@@ -65,8 +109,11 @@ export async function main(args = process.argv.slice(2)) {
   invariant(command === 'bench' || command === 'run', 'unknown-command');
   invariant(positionals.length <= 1, 'unexpected-arguments');
   let config;
-  if (command === 'bench') config = { url: positionals[0], requiredVisuals: [] };
-  else {
+  if (command === 'bench') {
+    config = { url: positionals[0], requiredVisuals: [] };
+    if (values['target-id'] !== undefined) config.targetId = values['target-id'];
+  } else {
+    invariant(values['target-id'] === undefined, 'target-id-belongs-in-scenario');
     const file = positionals[0] ?? 'scenario.json';
     invariant((await stat(file)).size <= 1024 * 1024, 'scenario-too-large');
     config = JSON.parse(await readFile(file, 'utf8'));
@@ -75,26 +122,25 @@ export async function main(args = process.argv.slice(2)) {
   if (values.runs !== undefined) config.runs = Number(values.runs);
   if (values.channel !== undefined) config.browserChannel = values.channel;
   config = scenario(config);
-  const output = values.out ?? `${config.label}.pulse.json`;
-  const outputHandle = await preflightOutput(output);
-  let finished = false;
-  try {
-    const result = await run(config);
-    await outputHandle.writeFile(JSON.stringify(result, null, 2));
-    finished = true;
-    const summary = summarize(result);
-    console.log(JSON.stringify({ status: result.samples.every(s => ['complete', 'not-instrumented'].includes(s.status)) ? 'captured' : 'incomplete', ...summary }, null, 2));
-    if (result.samples.some(s => !['complete', 'not-instrumented'].includes(s.status))) process.exitCode = 2;
-  } finally {
-    await outputHandle.close();
-    // Keep an empty reserved file on failure: never erase a concurrent writer.
-    if (!finished) console.error('capture-not-saved; reserved output is incomplete');
-  }
+  const output = await preflightOutput(values.out ?? `${config.label}.pulse.json`);
+  let result;
+  try { result = await run(config); }
+  catch (error) { await output.abort(); throw error; }
+  await output.commit(JSON.stringify(result, null, 2));
+  const summary = summarize(result);
+  const captured = result.samples.every(s => ['complete', 'not-instrumented'].includes(s.status));
+  console.log(JSON.stringify({ status: captured ? 'captured' : 'incomplete', ...summary }, null, 2));
+  if (!captured) process.exitCode = 2;
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch(error => {
-    const code = ['EEXIST','ENOENT','EACCES','EPERM'].includes(error.code) ? error.code :
-      /^[a-z][a-z0-9-]{0,80}$/.test(error.message) ? error.message : 'check-arguments-paths-and-browser';
-    console.error(`pulse-command-failed: ${code}`); process.exitCode = 1;
+export function errorCode(error) {
+  return ['EEXIST', 'ENOENT', 'EACCES', 'EPERM'].includes(error?.code) ? error.code :
+    /^[a-z][a-z0-9-]{0,80}$/.test(error?.message ?? '') ? error.message : 'check-arguments-paths-and-browser';
+}
+export function cli(args) {
+  return main(args).catch(error => {
+    const code = errorCode(error);
+    console.error(`pulse-command-failed: ${code}`);
+    if (guidance[code]) console.error(guidance[code]);
+    process.exitCode = 1;
   });
 }

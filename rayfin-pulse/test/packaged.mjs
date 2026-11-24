@@ -18,8 +18,18 @@ const artifacts=join(root,'artifacts');
 const outcome={schema:'rayfin-pulse-acceptance',version:1,status:'failed',packages:[],acceptance:null};
 try {
   await mkdir(artifacts,{recursive:true});
-  const packed=JSON.parse((await command(['pack','--workspaces','--json','--pack-destination',artifacts],root)).stdout);
+  const generated=['dashboard/schema.js','dashboard/results.json'];
+  for(const file of generated)await rm(join(root,'packages','cli',file),{force:true});
+  // prepack (build.mjs) must run even if the ambient npm config disables lifecycle scripts.
+  const packed=JSON.parse((await command(['pack','--workspaces','--json','--ignore-scripts=false','--pack-destination',artifacts],root)).stdout);
+  const expectedVersion=JSON.parse(await readFile(join(root,'packages','cli','package.json'),'utf8')).version;
   for(const entry of packed){
+    if(entry.version!==expectedVersion)throw new Error('unexpected-package-version');
+    const listed=new Set(entry.files.map(f=>f.path));
+    if(entry.name==='@rayfin-pulse/cli'){
+      for(const file of [...generated,'bin.mjs','cli.mjs','dashboard/index.html','dashboard/app.js','dashboard/style.css','rayfin/rayfin.yml'])
+        if(!listed.has(file))throw new Error('missing-packed-file');
+    }
     const bytes=await readFile(join(artifacts,entry.filename));
     outcome.packages.push({name:entry.name,version:entry.version,file:entry.filename,
       sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length});

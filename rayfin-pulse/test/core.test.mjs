@@ -1,23 +1,51 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPulse, createRum } from '@rayfin-pulse/sdk';
-import { compare, validateResult } from '@rayfin-pulse/sdk/schema';
+import { compare, validateResult, summarize, canonical } from '@rayfin-pulse/sdk/schema';
 import { scenario } from '../packages/cli/scenario.mjs';
 import { openResults } from '../packages/cli/server.mjs';
-import { preflightOutput, formatComparison } from '../packages/cli/cli.mjs';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { preflightOutput, formatComparison, errorCode, guidance } from '../packages/cli/cli.mjs';
+import { mkdtemp, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { get } from 'node:http';
 
+const support = () => ({navigation:true,paint:true,lcp:true,longtask:true,loaf:false});
 export function result() {
   return { schema: 'rayfin-pulse', version: 1, appId:'app',environment:'test',label:'baseline',evidence:'fixture',
-    conditions:{profile:'cold',runs:2,viewport:{width:1280,height:720},timeoutMs:1000,settleMs:100,
-      reportId:'report',requiredVisuals:['summary'],steps:[]},
-    samples:Array.from({length:2},()=>({status:'complete',reason:'ready',
+    conditions:{mode:'instrumented',targetId:'page',profile:'cold',runs:2,viewport:{width:1280,height:720},timeoutMs:1000,
+      settleMs:100,spanBudget:2000,browser:{channel:'msedge',version:'159.0'},reportId:'report',
+      visualPool:['summary'],requiredVisuals:['summary'],steps:[]},
+    samples:Array.from({length:2},()=>({status:'complete',reason:'ready',documentCache:'network',
       metrics:{ttfbMs:10,fcpMs:20,lcpMs:30,reportReadyMs:40},
-      lcp:{state:'settled',observedUntilMs:140,windowMs:100},spans:[],steps:[],
-      support:{navigation:true,paint:true,lcp:true,longtask:true,loaf:false}})) };
+      lcp:{state:'settled',anchor:'report-ready',anchorMs:40,cutoffMs:140,observedUntilMs:140,windowMs:100},
+      spans:[{source:'app',id:'summary',phase:'query-wait',stepId:null,startMs:5,endMs:30}],truncatedSpans:0,steps:[],
+      support:support()})) };
+}
+export function withStep(r) {
+  r.conditions.steps=[{id:'filter',action:'click',timeoutMs:1000,requiredVisuals:['summary']}];
+  r.samples.forEach(s=>{
+    s.steps=[{id:'filter',status:'complete',durationMs:50}];
+    s.spans.push({source:'runner',id:'filter',phase:'interaction',stepId:'filter',startMs:200,endMs:250});
+  });
+  return r;
+}
+export function browserOnly() {
+  const r=result();
+  Object.assign(r.conditions,{mode:'browser-only',targetId:null,reportId:null,visualPool:[],requiredVisuals:[]});
+  r.samples.forEach(s=>{
+    Object.assign(s,{status:'not-instrumented',reason:'browser-only',spans:[]});
+    s.metrics.reportReadyMs=null;
+    s.lcp={state:'settled',anchor:'fcp',anchorMs:20,cutoffMs:120,observedUntilMs:120,windowMs:100};
+  });
+  return r;
+}
+export function scrubbedSample(r,reason) {
+  const s=r.samples[0];
+  Object.assign(s,{status:reason==='auth-gate'?'auth-required':'failed',reason,documentCache:'unknown',spans:[],truncatedSpans:0,steps:[],
+    metrics:{ttfbMs:null,fcpMs:null,lcpMs:null,reportReadyMs:null},
+    lcp:{state:'not-observed',anchor:null,anchorMs:null,cutoffMs:null,observedUntilMs:null,windowMs:100}});
+  return r;
 }
 test('generation tokens reject delayed callbacks and null/unmounted elements', () => {
   const p=createPulse({reportId:'report',visualIds:['summary'],spanIds:['boot']});
@@ -71,52 +99,143 @@ test('transport errors propagate, no hidden retry',async()=>{
 });
 test('partial LCP coverage and incompatible observation windows withhold deltas in all formats',()=>{
   const base=result(), candidate=result();candidate.label='candidate';
-  candidate.samples[1].lcp.state='deadline';
+  Object.assign(candidate.samples[1].support,{lcp:false});
+  Object.assign(candidate.samples[1].lcp,{state:'unsupported'});candidate.samples[1].metrics.lcpMs=null;
   let c=compare([base,candidate]);
   assert.equal(c[0].metrics.lcpMs.deltaMs,null);
   assert.equal(c[0].metrics.lcpMs.reason,'incompatible-lcp-coverage');
   assert.match(formatComparison(c,'markdown'),/incompatible-lcp-coverage/);
   assert.match(formatComparison(c,'json'),/incompatible-lcp-coverage/);
-  candidate.conditions.settleMs=200;candidate.samples.forEach(s=>{
-    s.lcp.windowMs=200;s.lcp.observedUntilMs=240;
-  });
-  candidate.samples[1].lcp.state='settled';
-  c=compare([base,candidate]);assert.equal(c[0].metrics.lcpMs.deltaMs,null);
+  const wide=result();wide.conditions.settleMs=200;wide.samples.forEach(s=>Object.assign(s.lcp,{windowMs:200,cutoffMs:240,observedUntilMs:240}));
+  c=compare([base,wide]);assert.equal(c[0].metrics.lcpMs.deltaMs,null);
   assert.ok(c[0].differences.includes('settleMs'));
 });
-test('cohorts, profiles, app/environment and evidence are comparison boundaries',()=>{
-  for(const key of ['profile','requiredVisuals','reportId']){
-    const a=result(),b=result();
-    b.conditions[key]=key==='profile'?'primed':key==='reportId'?'other':['trend'];
-    assert.equal(compare([a,b])[0].metrics.reportReadyMs.deltaMs,null);
+test('cohorts, profiles, targets, browsers and steps are comparison boundaries; unordered cohorts are canonical',()=>{
+  const mutations={profile:c=>c.profile='primed',requiredVisuals:c=>{c.visualPool=['summary','trend'];c.requiredVisuals=['trend'];},
+    reportId:c=>c.reportId='other',targetId:c=>c.targetId='other-page',browser:c=>c.browser={channel:'chrome',version:'159.0'},
+    version:c=>c.browser.version='160.0'};
+  for(const [name,mutate] of Object.entries(mutations)){
+    const a=result(),b=result();mutate(b.conditions);
+    const [c]=compare([a,b]);
+    assert.equal(c.blocker,'incompatible-conditions',name);
+    assert.equal(c.metrics.reportReadyMs.deltaMs,null);assert.equal(c.captureRate.deltaPoints,null);
   }
+  const a=result(),b=result();
+  a.conditions.visualPool=['summary','trend'];a.conditions.requiredVisuals=['summary','trend'];
+  b.conditions.visualPool=['trend','summary'];b.conditions.requiredVisuals=['trend','summary'];
+  assert.equal(compare([a,b])[0].blocker,null);
+  assert.deepEqual(canonical({b:1,a:{visualPool:['z','a'],steps:[{id:'b'},{id:'a'}]}}),
+    {a:{steps:[{id:'b'},{id:'a'}],visualPool:['a','z']},b:1});
+  const s1=withStep(result()),s2=withStep(result());s2.conditions.steps[0].timeoutMs=900;
+  assert.ok(compare([s1,s2])[0].differences.includes('steps'));
+  s2.conditions.steps[0].timeoutMs=1000;s2.conditions.steps[0].action='type';
+  assert.equal(compare([s1,s2])[0].steps.filter.deltaMs,null);
   const c=compare([result(),result(),result()]);assert.equal(c.length,2);
 });
-test('validator rejects data-bearing fields, unsupported schema and contradictory timing',()=>{
-  for(const mutate of [
-    r=>r.url='https://secret',
-    r=>r.samples[0].query='private',
-    r=>r.version=2,
-    r=>r.samples[0].lcp.observedUntilMs=1,
-    r=>r.samples[0].status='auth-required',
-    r=>r.samples[0].spans.push({id:'secret title',phase:'custom',stepId:null,startMs:0,endMs:1}),
-    r=>r.samples[0].spans.push({id:'boot',phase:'custom',stepId:null,startMs:2,endMs:1})
-  ]){const r=result();mutate(r);assert.throws(()=>validateResult(r));}
+test('unidentified bench targets never produce deltas',()=>{
+  const a=browserOnly(),b=browserOnly();
+  const [c]=compare([a,b]);
+  assert.equal(c.blocker,'unidentified-target');
+  assert.equal(c.metrics.fcpMs.deltaMs,null);assert.equal(c.captureRate.deltaPoints,null);
+  assert.equal(c.readyRate.baseline,null);
+  assert.match(formatComparison([c],'text'),/Target not identified/);
+  a.conditions.targetId=b.conditions.targetId='home';
+  assert.equal(compare([a,b])[0].metrics.fcpMs.deltaMs,0);
+});
+test('step timings are summarized with coverage in JSON and markdown',()=>{
+  const a=withStep(result()),b=withStep(result());b.label='candidate';
+  const [c]=compare([a,b]);
+  assert.equal(c.steps.filter.deltaMs,0);assert.equal(c.steps.filter.candidate.count,2);
+  const s=summarize(a);assert.equal(s.steps.filter.p50,50);assert.equal(s.readyRate,1);
+  assert.match(formatComparison([c],'markdown'),/step:filter \| 50 \| 50 \| 0 \| 2 \/ 2/);
+});
+test('validator rejects data-bearing fields, unsupported schema and contradictory combinations',()=>{
+  const cases={
+    url:r=>r.url='https://secret',
+    query:r=>r.samples[0].query='private',
+    version:r=>r.version=2,
+    lcpWindow:r=>r.samples[0].lcp.observedUntilMs=1,
+    authWithTiming:r=>{r.samples[0].status='auth-required';r.samples[0].reason='auth-gate';},
+    nullTimingComplete:r=>r.samples[0].metrics.reportReadyMs=null,
+    failedReasonAsIncomplete:r=>{r.samples[0].status='incomplete';r.samples[0].reason='wrong-document';},
+    rawSpanName:r=>r.samples[0].spans.push({source:'app',id:'secret title',phase:'custom',stepId:null,startMs:0,endMs:1}),
+    reversed:r=>r.samples[0].spans.push({source:'app',id:'boot',phase:'custom',stepId:null,startMs:2,endMs:1}),
+    browserPhaseAsApp:r=>r.samples[0].spans.push({source:'app',id:'boot',phase:'longtask',stepId:null,startMs:0,endMs:1}),
+    settleAtTimeout:r=>r.conditions.settleMs=r.conditions.timeoutMs,
+    lcpAfterCutoff:r=>r.samples[0].metrics.lcpMs=141,
+    lcpUnsettled:r=>Object.assign(r.samples[0].lcp,{state:'deadline',observedUntilMs:100}),
+    budgetTooSmall:r=>r.conditions.spanBudget=3,
+    stepWithoutInteraction:r=>{withStep(r);r.samples[0].spans=r.samples[0].spans.filter(s=>s.phase!=='interaction');},
+    stepSpanMismatch:r=>{withStep(r);r.samples[0].spans.find(s=>s.phase==='interaction').endMs+=5;},
+    noPaintWithAnchor:r=>{const b=browserOnly();Object.assign(r,b);r.samples[0].status='incomplete';r.samples[0].reason='no-paint';},
+    primerWithTiming:r=>{r.samples[0].status='failed';r.samples[0].reason='primer-failed';}
+  };
+  for(const [name,mutate] of Object.entries(cases)){
+    const r=result();mutate(r);assert.throws(()=>validateResult(r),undefined,name);
+  }
+  const honest=result();Object.assign(honest.samples[1],{status:'incomplete',reason:'deadline'});
+  honest.samples[1].metrics.reportReadyMs=null;honest.samples[1].metrics.lcpMs=null;
+  Object.assign(honest.samples[1].lcp,{state:'deadline',anchor:null,anchorMs:null,cutoffMs:null,observedUntilMs:900});
+  assert.doesNotThrow(()=>validateResult(honest));
+  assert.equal(summarize(honest).statusCounts.incomplete,1);assert.equal(summarize(honest).reasonCounts.deadline,1);
+  assert.doesNotThrow(()=>validateResult(scrubbedSample(result(),'auth-gate')));
+  assert.doesNotThrow(()=>validateResult(scrubbedSample(result(),'primer-failed')));
 });
 test('scenario rejects unknown executable escape hatches and unsafe inputs',()=>{
   for(const config of [{url:'file:///private'}, {url:'http://user:pass@localhost'}, {url:'http://localhost',prepareModule:'private'},
-    {url:'http://localhost',runs:31}, {url:'http://localhost',requiredVisuals:['raw name']}]){
+    {url:'http://localhost',runs:31}, {url:'http://localhost',requiredVisuals:['raw name']},
+    {url:'http://localhost',settleMs:1000,timeoutMs:1000},
+    {url:'http://localhost',reportId:'r',requiredVisuals:['a'],steps:[{id:'s',action:'click',selector:'#x',requiredVisuals:['b']}]},
+    {url:'http://localhost',reportId:'r',requiredVisuals:['a'],spanBudget:2}]){
     assert.throws(()=>scenario(config));
   }
-  assert.equal(scenario({url:'http://localhost'}).evidence,'local-dev');
+  const s=scenario({url:'http://localhost'});
+  assert.equal(s.evidence,'local-dev');assert.equal(s.targetId,null);
+  const pooled=scenario({url:'http://localhost',reportId:'r',visualPool:['a','b'],requiredVisuals:['a'],
+    steps:[{id:'tab',action:'click',selector:'#t',requiredVisuals:['b']}]});
+  assert.deepEqual(pooled.visualPool,['a','b']);assert.equal(pooled.steps[0].timeoutMs,pooled.timeoutMs);
 });
-test('output collisions and missing parents fail before capture',async()=>{
+test('output is published exclusively; a failed run leaves nothing and never overwrites',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'pulse-output-'));
   try{
     const path=join(dir,'existing.json');await writeFile(path,'keep');
     await assert.rejects(preflightOutput(path),{code:'EEXIST'});
     await assert.rejects(preflightOutput(join(dir,'absent','x.json')),{code:'ENOENT'});
+    const target=join(dir,'out.json');
+    const failed=await preflightOutput(target);await failed.abort();
+    assert.deepEqual((await readdir(dir)).sort(),['existing.json']);
+    const first=await preflightOutput(target),second=await preflightOutput(target);
+    await first.commit('one');
+    await assert.rejects(second.commit('two'),{code:'EEXIST'});
+    assert.equal(await readFile(target,'utf8'),'one');
+    assert.deepEqual((await readdir(dir)).sort(),['existing.json','out.json']);
   }finally{await rm(dir,{recursive:true});}
+});
+test('launch failures carry actionable guidance',()=>{
+  assert.equal(errorCode(new Error('browser-launch-failed')),'browser-launch-failed');
+  assert.match(guidance['browser-launch-failed'],/--channel/);
+  assert.equal(errorCode(new Error('C:\\secret path failed')),'check-arguments-paths-and-browser');
+});
+test('SDK bounds span storage without throwing, and RUM failures never reach app callbacks',()=>{
+  const p=createPulse({reportId:'report',visualIds:['summary'],spanIds:['boot'],maxSpans:2,
+    rum:{record(){throw new Error('rum-down');}}});
+  for(let i=0;i<5;i++){p.startSpan('boot',p.scope);assert.doesNotThrow(()=>p.endSpan('boot',p.scope));}
+  const snap=p.snapshot();
+  assert.equal(snap.spans.length,2);assert.equal(snap.droppedSpans,3);assert.ok(snap.rumErrors>=1);
+  const recorded=[];
+  const caller=createPulse({reportId:'report',visualIds:['summary'],spanIds:['boot'],rum:{record:e=>recorded.push(e)}});
+  caller.startSpan('boot',caller.scope);caller.endSpan('boot',caller.scope);
+  assert.equal(recorded.length,1);
+  assert.equal(JSON.stringify(recorded).includes('http'),false);
+});
+test('registration limits apply to the combined visual and custom ID space',()=>{
+  const many=n=>Array.from({length:n},(_,i)=>`v${i}`);
+  assert.throws(()=>createPulse({reportId:'r',visualIds:many(60),spanIds:many(60).map(x=>`s${x}`)}));
+  assert.throws(()=>createPulse({reportId:'r',visualIds:['a'],spanIds:['a']}));
+  assert.throws(()=>createPulse({reportId:'r',visualIds:['a'],initialVisuals:['b']}));
+  assert.doesNotThrow(()=>createPulse({reportId:'r',visualIds:many(50),spanIds:many(50).map(x=>`s${x}`)}));
+  const pool=createPulse({reportId:'r',visualIds:['a','b'],initialVisuals:['a']});
+  assert.deepEqual(pool.snapshot().visualIds,['a','b']);
 });
 test('local server serves only allow-listed files and denies hostile origins and Host headers',async()=>{
   const {server,url}=await openResults([result()]);

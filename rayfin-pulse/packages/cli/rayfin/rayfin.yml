@@ -13,4 +13,5 @@ services:
   staticHosting:
     enabled: true
     folder: dashboard
+    buildCommand: node build.mjs
     indexDocument: index.html
