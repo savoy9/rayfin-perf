@@ -1,0 +1,13 @@
+{
+  "name": "@rayfin-pulse/cli",
+  "version": "1.0.0-beta.1",
+  "private": true,
+  "type": "module",
+  "bin": { "rayfin-pulse": "./cli.mjs", "pulse": "./cli.mjs" },
+  "exports": { "./runner": "./runner.mjs", "./server": "./server.mjs", "./fixture": "./fixture.mjs" },
+  "files": ["*.mjs", "dashboard", "rayfin"],
+  "engines": { "node": ">=22" },
+  "scripts": { "prepack": "node build.mjs" },
+  "dependencies": { "@rayfin-pulse/sdk": "1.0.0-beta.1", "playwright-core": "1.58.2" },
+  "license": "MIT"
+}

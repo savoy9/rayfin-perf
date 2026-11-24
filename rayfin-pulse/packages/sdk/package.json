@@ -1,0 +1,9 @@
+{
+  "name": "@rayfin-pulse/sdk",
+  "version": "1.0.0-beta.1",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./index.js", "./schema": "./schema.js" },
+  "files": ["index.js", "schema.js"],
+  "license": "MIT"
+}

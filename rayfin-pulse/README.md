@@ -1,0 +1,239 @@
+# Rayfin Pulse beta
+
+Tenant-neutral measurement toolkit, **`rayfin-pulse` v1** schema. This is a clean
+break from `rayfin-first-load`; alpha files and pinned artifacts are unchanged
+and cannot be imported. Measurement only: no optimization, correctness/pixel
+assertions, caller budget enforcement, sign-in automation, or tenant writes.
+
+## Local quickstart
+
+Node 22 or newer and a supported installed Chromium browser are required. The
+SDK has zero dependencies; Playwright is confined to the CLI.
+
+```powershell
+cd rayfin-pulse
+npm ci --ignore-scripts --no-audit --no-fund
+npm test
+node test/packaged.mjs
+```
+
+In this managed environment use the already configured private npm feed. Never
+copy its credentials or configuration into a consumer or artifact. On Windows,
+the acceptance gate uses installed Edge; on Ubuntu it uses Playwright Chromium:
+`node test/packaged.mjs --install-browser`. The latter downloads a browser and
+requires the standard hosted Ubuntu system dependencies. It requires no tenant,
+Windows machine, Fabric capacity or sign-in. No workflow runs are started by
+these instructions. The existing private-main, manual-dispatch workflow retains
+its billing and dispatch guardrails.
+
+`artifacts/` contains three private package tarballs. Install all three explicitly
+in a clean consumer (`npm install <sdk.tgz> <cli.tgz> <fabric.tgz>`). No publication
+is needed or performed. The packaged gate installs exactly those tarballs,
+checks their SHA-256 digests before and after the consumer run, and exercises the
+installed binaries, modules, fixture and dashboard.
+
+```powershell
+pulse init
+pulse bench http://127.0.0.1:5173 --channel msedge --out browser.pulse.json
+pulse run scenario.json --channel msedge --label baseline --out baseline.pulse.json
+pulse compare baseline.pulse.json candidate.pulse.json third.pulse.json --format markdown
+pulse open baseline.pulse.json candidate.pulse.json
+```
+
+`bench` is deliberately **browser-only**, including on instrumented pages: it
+does not guess your report identity or visual cohort. `reportReadyMs` remains
+null, status is `not-instrumented`, and completion is not claimed. Use `run` to
+declare the report and cohort. Supported channels: `msedge`, `chrome`, `chromium`
+(default Playwright-managed Chromium). No browser is silently downloaded.
+
+Outputs are reserved exclusively **before launching a browser**. Existing files,
+missing parent directories and non-writable paths fail immediately. A capture
+failure can leave an empty reserved file; it is not a valid result. No existing
+file is overwritten. Exit codes: `0` captured or utility success, `1` invalid
+input/setup, `2` captured suite with incomplete/gated/failed samples. CLI errors
+use sanitized codes; browser errors, URLs and local paths are never echoed.
+
+## Instrumentation contract
+
+```javascript
+import { createPulse } from '@rayfin-pulse/sdk';
+
+const pulse = window.__rayfinPulse = createPulse({
+  reportId: 'sales-report',
+  visualIds: ['summary', 'trend'],
+  spanIds: ['boot']
+});
+const scope = pulse.scope; // Capture before launching this generation's work.
+pulse.startSpan('boot', scope);
+pulse.visualLayoutReady(scope); // May precede asynchronous child mounts.
+pulse.visualQueryStart('summary', scope);
+// After query data has been committed to the visual:
+pulse.visualDataCommitted('summary', scope);
+// After the renderer's own async work has finished:
+pulse.visualReady('summary', scope, element);
+pulse.endSpan('boot', scope);
+```
+
+All required visuals must signal query start, data commit, and ready, in order.
+The SDK records durations from **actual hook observations**, not an inferred
+query engine interval. Ready is the author's signal after two animation-frame
+opportunities with the element still connected and `isCurrent()` true; it is
+**not proof of paint, visibility, pixel correctness or a causal critical path**.
+`visualReady(id, scope, element, isCurrent)` handles null/detached refs without
+throwing. `visualFailed(id, scope)` fails the sample. SDK calls on unregistered
+IDs throw; stale tokens return false or are ignored. Snapshot copies never
+expose DOM nodes or payload data.
+
+On each declared interaction the runner calls `beginInteraction(step.id,
+step.requiredVisuals)` before the action. The app event handler captures
+`pulse.scope` once before starting its new async work, then uses that token for
+**all** callbacks and calls `visualLayoutReady(scope)` for the generation.
+Never read the latest scope inside a delayed completion callback: that would
+misattribute stale work. There is intentionally no compatibility fallback for
+tokenless hooks. SDK initialization/reset or missing generations during a step
+cannot satisfy readiness.
+
+```json
+{
+  "url": "http://127.0.0.1:5173",
+  "appId": "app",
+  "environment": "test",
+  "label": "baseline",
+  "reportId": "sales-report",
+  "requiredVisuals": ["summary", "trend"],
+  "profile": "cold",
+  "runs": 5,
+  "timeoutMs": 10000,
+  "settleMs": 500,
+  "viewport": { "width": 1280, "height": 720 },
+  "steps": [{
+    "id": "filter",
+    "action": "click",
+    "selector": "#filter-control",
+    "requiredVisuals": ["summary", "trend"],
+    "timeoutMs": 5000
+  }],
+  "auth": [{ "selector": "[data-sign-in]" }]
+}
+```
+
+`select` uses `value` with `selectOption`; `type` uses `value` with `fill` (one
+input event, not character-by-character typing). Each step must declare a
+nonempty subset of initial required visuals. Up to 20 steps / 100 visuals /
+30 samples; a sample's page and context are always closed. Cold means a fresh
+nonpersistent context per sample. Primed means a discarded successful load in
+that same context before measurement; service workers remain blocked. Neither
+profile asserts server/engine-cache state. Step deadlines include action time.
+The optional arbitrary-JS escape hatch is not shipped in this local candidate.
+
+`expectedUrl` defaults to the exact target including query and fragment. Report
+ID, document identity and visible sign-in markers are fail-closed. Known Entra
+navigation, configured `auth.urlPrefix` navigation, HTTP 401/403 or visible
+`[data-rayfin-auth]` markers suppress all timings; do not time sign-in. Add
+application-specific selectors/prefixes for other supported sign-in flows.
+This is not a universal authentication detector. Unverifiable frame/capture
+errors fail rather than accepting a ready sample. Authentication setup and
+account renewal remain human-owned; no delegated-auth qualification is claimed.
+
+## Data and comparison semantics
+
+The shared SDK `./schema` validator is used by runner, CLI and dashboard. Files
+have no query text, query/typed values, URL, selector, token, DOM text, screenshots
+or raw report/visual names. Unknown fields and alpha schemas are rejected.
+**Safe identifiers** match `[a-z][a-z0-9_-]{0,47}` and must be caller-assigned,
+reviewed opaque codes (not user names, data, titles or an encoding of secrets).
+A regex cannot establish that an identifier is non-sensitive; that remains the
+integrator's responsibility.
+
+Recorded conditions include profile, viewport, report/cohort and declared step
+IDs, timeout and settling window, not selectors or values. They do **not** prove
+identical data, filter values, report revisions, network, CPU or backend caches.
+Use reviewed app/environment/label codes to organize runs; deltas are
+observational, never causal. Compare withholds deltas for differing recorded
+conditions and incomplete metric coverage. Any partially settled LCP suite,
+unsupported LCP, missing LCP sample or differing observation-window policy
+withholds LCP deltas, avoiding fastest-survivor comparisons. Readiness is never
+substituted with LCP. LCP observation stops before declared input; it is a
+pre-interaction window, not navigation-lifetime LCP. Browser-only observation
+uses the fixed post-navigation settling window, not report readiness.
+
+The dashboard uses these same comparison functions. Overview shows coverage,
+individual-sample distributions and completion; Gantt auto-selects the median
+readiness sample, uses actual start/end durations, and optionally overlays the
+baseline median as outlined bars. Unsupported Navigation/Paint/LCP/Long
+Tasks/LoAF tracks are explicit. `request-to-response` is not isolated backend
+time; `navigation-to-layout` includes framework/bootstrap/auth resume only as
+an observed aggregate. No critical-path highlight is claimed without causal
+evidence. Only completed hook intervals are displayed; missing intervals are
+not fabricated. Trends, live RUM queries and backend-engine attribution remain
+unavailable pending Track 2.
+
+## Offline Rayfin dashboard and server boundary
+
+One dashboard app is shipped under the CLI's `dashboard/` with a Rayfin static
+app manifest. `npm pack` builds its local schema asset and empty results asset.
+It requires no shared storage or connector. `pulse open` serves only fixed
+bundled assets and validated, preloaded result objects, bound to `127.0.0.1` on
+an OS-selected port; it does not serve the filesystem. Host/Origin/fetch-site
+checks reject foreign callers, non-GET requests and unknown routes. No proxy,
+upload endpoint, dynamic path resolution, CORS or browser auto-launch is
+provided. Anyone on the same local machine can access the loopback viewer;
+use only approved sanitized artifacts.
+
+Import local JSON files in the browser or preload them on the CLI. After initial
+static loading, comparisons and trace rendering work offline. All rendering
+uses text nodes/typed SVG attributes and an external-script CSP. This is local
+JSON mode of the same app; the future Eventhouse mode is gated, **not mocked as
+a live connector**.
+
+## Production RUM: explicit opt-in, no bundled network transport
+
+Synthetic SDK use never uploads. To enable production telemetry supply `rum`
+to `createPulse` or use `createRum` directly. `enabled` defaults to false;
+`sampleRate` defaults to `0.1` **only once enabled**. A sampled client chooses
+one uniform cryptographic sample decision for its lifetime, never per-event or
+per-metric sampling. Keep one client alive across the application's session
+and route changes; recreating it starts a new session. No storage/cookie,
+browser fingerprint or user identity is read.
+
+```javascript
+const pulse = createPulse({
+  reportId: 'sales-report', visualIds: ['summary', 'trend'],
+  rum: {
+    enabled: true, sampleRate: 0.1, appId: 'app', environment: 'prod',
+    routeIds: ['home'], eventIds: ['filter'],
+    onFlush: async batch => approvedTransport(batch)
+  }
+});
+pulse.recordPage('home'); // Registered route code, never location.href.
+pulse.recordUsage('filter');
+await pulse.flush();
+// On consent withdrawal / end of session:
+pulse.dispose();
+```
+
+The caller supplies consent, endpoint authorization, permission review, secure
+transport, flush cadence, rate policy and retention. There is **no** default
+fetch/beacon/unload handler, secret or tenant identity. `onFlush` is a permission
+boundary: the toolkit cannot constrain what custom caller code does.
+Events are schema-projected to registered IDs and durations. Default queue:
+100 events / 32768 bytes per batch (hard maxima 500 / 65536); at most one flush
+in flight. Overflow is counted as `dropped`; transport errors propagate, with
+no hidden retry and no failed-batch retention. Explicit `flush()` is required.
+`dispose()` drops queued events and disables future records/flushes.
+
+Session UUIDs and optional cohort hashes are **pseudonymous, not anonymous**.
+They remain subject to the team's privacy and retention requirements.
+`cohortKeyHash` is absent by default and requires
+`allowPseudonymousCohort: true` plus a caller-supplied 64-character lowercase
+hex digest. The SDK never accepts/hashes raw identities or persists these IDs.
+
+## Fabric status
+
+`@rayfin-pulse/fabric` is an explicit gated package boundary. `push`, `setupdb`,
+DDL, ingest, local Fabric proxy and Trends are **not implemented**. Current
+official docs do not establish an Eventhouse token audience for Rayfin
+Functions; transport selection cannot follow the original relay assumption
+without a live authorized probe. See [the authorization gate](docs/fabric-auth-gate.md)
+for sources, approved identity/resource prerequisites and remaining questions.
+No tenant settings, consent grants, live data or deployments were changed.

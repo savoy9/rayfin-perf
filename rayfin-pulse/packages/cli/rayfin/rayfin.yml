@@ -1,0 +1,16 @@
+id: rayfin-pulse
+name: Rayfin Pulse
+version: 1.0.0
+services:
+  auth:
+    enabled: false
+  data:
+    enabled: false
+  storage:
+    enabled: false
+  functions:
+    enabled: false
+  staticHosting:
+    enabled: true
+    folder: dashboard
+    indexDocument: index.html

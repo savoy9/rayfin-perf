@@ -1,0 +1,6 @@
+node_modules/
+artifacts/
+*.pulse.json
+scenario.json
+packages/cli/dashboard/schema.js
+packages/cli/dashboard/results.json

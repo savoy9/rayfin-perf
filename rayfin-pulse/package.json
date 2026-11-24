@@ -1,0 +1,12 @@
+{
+  "name": "rayfin-pulse-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node test/acceptance.mjs",
+    "pack:all": "npm pack --workspaces --pack-destination artifacts"
+  },
+  "engines": { "node": ">=22" }
+}

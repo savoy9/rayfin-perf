@@ -38,6 +38,15 @@ jobs:
         run: >-
           ./rayfin-benchmark/ci/verify-package.ps1 -HostedPublic
           -OutputDirectory (Join-Path $env:RUNNER_TEMP "rayfin-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")
+      - name: Verify the tenant-neutral Pulse packages
+        working-directory: rayfin-pulse
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+          if ($LASTEXITCODE -ne 0) { throw 'pulse-install-failed' }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw 'pulse-unit-tests-failed' }
+          node test/packaged.mjs --install-browser --out (Join-Path $env:RUNNER_TEMP 'pulse-outcome.json')
+          if ($LASTEXITCODE -ne 0) { throw 'pulse-package-acceptance-failed' }
       - name: Retain safe run evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -45,4 +54,12 @@ jobs:
           name: rayfin-package-outcome-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rayfin-${{ github.run_id }}-${{ github.run_attempt }}/outcome.json
           if-no-files-found: error
+          retention-days: 3
+      - name: Retain Pulse fixture evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rayfin-pulse-outcome-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pulse-outcome.json
+          if-no-files-found: warn
           retention-days: 3
