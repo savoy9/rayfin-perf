@@ -1,0 +1,17 @@
+id: rayfin-first-load-viewer
+name: Rayfin First Load Viewer
+version: 1.0.0
+services:
+  auth:
+    enabled: false
+  data:
+    enabled: false
+  storage:
+    enabled: false
+  functions:
+    enabled: false
+  staticHosting:
+    enabled: true
+    folder: viewer/dist
+    buildCommand: npm run build:fabric
+    indexDocument: index.html

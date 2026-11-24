@@ -1,0 +1,18 @@
+:root { color-scheme: light dark; font: 100%/1.55 system-ui, sans-serif; }
+body { margin: 0; }
+main { margin: auto; max-width: 68rem; padding: 2rem 1rem; }
+h1 { font-size: clamp(1.8rem, 5vw, 3rem); line-height: 1.1; margin-block: .3rem; }
+.eyebrow { color: LinkText; font-weight: 650; letter-spacing: .12em; text-transform: uppercase; }
+.inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 1rem; }
+label { border: 1px solid GrayText; border-radius: .5rem; font-weight: 650; padding: .8rem; }
+input { display: block; font-size: 1rem; margin-top: .4rem; max-width: 100%; }
+.table-scroll { overflow-x: auto; margin-top: 1.25rem; }
+table { border-collapse: collapse; width: 100%; }
+caption { font-size: 1.15rem; font-weight: 650; text-align: left; }
+th, td { border-bottom: 1px solid GrayText; text-align: left; padding: .45rem .65rem; overflow-wrap: anywhere; }
+tr[data-different] th { box-shadow: inset .2rem 0 LinkText; }
+td { font-variant-numeric: tabular-nums; }
+section { margin-top: 2rem; }
+section label { display: inline-block; }
+select { font: inherit; margin-left: .35rem; }
+svg { display: block; max-width: 100%; background: color-mix(in srgb, Canvas 92%, CanvasText); border-radius: .25rem; }

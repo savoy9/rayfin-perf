@@ -1,0 +1,12 @@
+{
+  "label": "Local synthetic report",
+  "evidence": "fixture",
+  "url": "http://127.0.0.1:4177/",
+  "viewport": { "width": 1440, "height": 900 },
+  "requiredVisuals": ["summary", "trend"],
+  "timeoutMs": 5000,
+  "settleMs": 300,
+  "cacheProfile": "cold",
+  "runs": 5,
+  "auth": [{ "layer": "host", "title": "Sign in required" }]
+}
