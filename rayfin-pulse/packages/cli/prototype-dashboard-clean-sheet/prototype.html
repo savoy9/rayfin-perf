@@ -1,0 +1,524 @@
+<!doctype html>
+<!-- PROTOTYPE (throwaway). Grill-design round 5. Shell, All reports, Compare and Run are shared.
+     Trend = stacked X (daily medians, full-history Wheeler limits) -> MR -> within-day panel -> DAU, then version lanes.
+     The five variants differ ONLY in the within-day panel (Trend · Over time · Day grain): how to show the loads inside each day / the p90.
+     Real data: Space Parts beta.6 synthetic cold + primed suites (Run tab Gantt source). Everything else is MOCK. -->
+<html lang="en"><head><meta charset="utf-8"><title>PROTOTYPE · Rayfin Pulse · round 5</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:12px/1.45 ui-monospace,Consolas,monospace;background:#1e1e1e;color:#cfcfcf}
+button,select{font:inherit;cursor:pointer}svg text{font-family:system-ui,"Segoe UI",sans-serif}
+[data-sel],[data-run],[data-rep],[data-span],[data-tab],[data-lane],[data-pt],[data-hl],[data-lod],[data-mt],[data-env],[data-ev]{cursor:pointer}.n{text-align:right;font-variant-numeric:tabular-nums}
+.sw{display:inline-block;width:12px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.ct{border-collapse:collapse;width:100%}.ct td,.ct th{text-align:left;padding:3px 6px;border-bottom:1px solid #2d2d2d;vertical-align:middle;white-space:nowrap}.ct th{font-weight:600;opacity:.65}.ct th.n{text-align:right}
+.ct tr.hl td{background:#0b3a5c}.ct tr[data-hl]:hover td{background:#2a2d2e}
+#picker{position:fixed;right:18px;bottom:18px;z-index:99;background:#111;color:#fff;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.45);padding:8px 10px 10px;font:12px system-ui;width:340px;border:2px solid #ff3ea5}
+#picker .grip{cursor:grab;color:#ff7cc4;font-weight:700;letter-spacing:.06em;user-select:none;margin-bottom:6px;font-size:11px}
+#picker .row{display:flex;align-items:center;gap:8px}#picker .row button{background:#333;color:#fff;border:0;border-radius:6px;width:32px;height:28px}
+#vname{flex:1;text-align:center;font-weight:700;font-size:13px}#vnote{color:#aaa;text-align:center;font-size:11px;min-height:14px;margin-top:3px}
+#picker .states{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:6px}#picker .states button:first-child{grid-column:span 2}
+#picker .states button{background:#222;color:#ccc;border:1px solid #444;border-radius:6px;padding:4px}
+#picker .states button.on{background:#ff3ea5;color:#111;border-color:#ff3ea5;font-weight:700}
+.vA{height:100vh;display:grid;grid-template-columns:240px minmax(0,1fr) 310px;grid-template-rows:auto 1fr}
+.vA .top{grid-column:1/4;display:flex;align-items:center;background:#252526;border-bottom:1px solid #333;padding:0 10px;gap:14px}
+.vA .brand{color:#4ec9b0;font-weight:700;letter-spacing:.1em}.vA .tabs{display:flex;margin-left:12px}
+.vA .tab{padding:8px 16px;border-top:2px solid transparent;color:#9d9d9d}.vA .tab.on{background:#1e1e1e;color:#fff;border-top-color:#0e7ad1}
+.vA .rsel,.csel{background:#3c3c3c;color:#ddd;border:1px solid #555;border-radius:2px;padding:2px 6px}
+.vA aside,.vA main{overflow:auto;padding:6px 10px 150px;min-height:0}.vA aside{background:#252526}.vA .insp{border-left:1px solid #333}.vA .insp td{overflow-wrap:anywhere;white-space:normal}.vA .insp table{table-layout:fixed;width:100%}
+.vA h3{font-size:11px;color:#8b8b8b;letter-spacing:.08em;text-transform:uppercase;margin:14px 0 6px;font-weight:600}
+.vA .it{display:flex;justify-content:space-between;gap:6px;padding:2px 6px 2px 10px;border-radius:3px}.vA .it:hover{background:#2a2d2e}.vA .it.on{background:#094771;color:#fff}.vA .it>span:last-child:not(:first-child){white-space:nowrap;flex:none}.vA .it.sub{padding-left:22px;font-size:11px}
+.tg{font-size:10px;border-radius:3px;padding:0 4px;margin-left:6px;white-space:nowrap}.tg.b{background:#666;color:#fff}.tg.c{background:#0e7ad1;color:#fff}.tg.fut{background:#5a4a1a;color:#f0c674}
+.tg.ci{background:#2f3b45;color:#9cdcfe}.tg.pr{background:#3b2f45;color:#d7a8ff}.tg.loc{background:#45402f;color:#f0d58a}.tg.real{background:#24452f;color:#8fe0a8}.tg.mock{background:#333;color:#999}
+.fail{color:#f48771}.dim{color:#7a7a7a}.lnk{color:#9cdcfe}.lnk:hover{text-decoration:underline}
+.chip{background:#2d2d2d;color:#ccc;border:1px solid #3c3c3c;border-radius:3px;padding:2px 8px;margin-right:4px}.chip.on{background:#0e639c;border-color:#0e639c;color:#fff}
+.seg{display:inline-flex;border:1px solid #3c3c3c;border-radius:3px;overflow:hidden;vertical-align:middle}.seg button{background:#2d2d2d;color:#bbb;border:0;border-right:1px solid #3c3c3c;padding:2px 9px}.seg button:last-child{border-right:0}.seg button.on{background:#0e639c;color:#fff}
+.mode{margin-left:auto;display:flex;align-items:center;gap:8px}.mode .seg button.on.loc{background:#7a5d12}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:8px 0}.tile{background:#252526;border:1px solid #333;padding:8px}.tile b{display:block;font-size:18px;color:#fff}
+.hint{color:#8b8b8b;padding:20px;border:1px dashed #3c3c3c;margin-top:10px}.note{color:#8b8b8b;margin:6px 0}
+.bar{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;margin:6px 0 8px}.bar .lb{color:#8b8b8b;font-size:11px;margin-right:4px}.eff{color:#4ec9b0}
+.cards{display:grid;grid-template-columns:1fr 1fr;gap:8px}.card{background:#232324;border:1px solid #333;padding:6px 8px 2px}
+.card .ch{display:flex;justify-content:space-between;gap:8px}.card .ch b{color:#9cdcfe}.card .cs{color:#8b8b8b;font-size:11px;display:flex;justify-content:space-between;gap:8px;white-space:nowrap}
+.fut-box{border:1px dashed #6b5a2a;padding:6px 8px;color:#bba;background:#26231a}.fut-box pre{white-space:pre-wrap;margin:4px 0 8px;color:#dcdcaa;font-size:11px}.fut-box tr.on td{color:#fff;font-weight:700;background:#4b3f12}
+.legend{display:grid;gap:4px}
+.ph{display:flex;justify-content:space-between;gap:10px;color:#8b8b8b;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;margin:12px 0 2px;border-top:1px solid #333;padding-top:6px}
+.cols{display:grid;grid-template-columns:62fr 38fr;gap:0}.cols>div{padding-right:10px}.cols>div+div{border-left:1px solid #333;padding:0 0 0 10px}
+.drw{display:flex}.drw>.m{flex:1;min-width:0}.drw>.d{width:380px;flex:none;border-left:1px solid #3c3c3c;margin-left:10px;padding-left:10px;background:#1b1b1c}
+textarea{width:100%;background:#2a2a2a;color:#ddd;border:1px solid #444;font:inherit;padding:4px;min-height:44px;resize:vertical}
+.btn{background:#0e639c;color:#fff;border:0;border-radius:3px;padding:3px 10px;margin-top:4px}.btn.sec{background:#3c3c3c;color:#ddd}
+.err{color:#f48771;font-size:11px}.kv{display:grid;grid-template-columns:auto 1fr;gap:1px 10px}.kv span:nth-child(odd){color:#8b8b8b}
+</style></head><body><div id="app"></div>
+<div id="picker"><div class="grip" id="grip">⠿ PROTOTYPE · ROUND 5 · drag me</div>
+<div class="row"><button data-act="prev">←</button><span id="vname"></span><button data-act="next">→</button></div><div id="vnote"></div>
+<div class="states" id="states"></div></div>
+<script>
+/* ---------- real Space Parts beta.6 suites + round-3 mock PR runs ---------- */
+const COLD={ttfb:[15.7,11,9.8,9,10.5],fcp:[400,292,328,296,320],lcp:[692,580,628,596,636],rr:[739.4,634.4,688.5,648.7,699.1]};
+const PRIMED={ttfb:[22.4,12.9,15.4,16.4,12.9],fcp:[292,308,284,284,272],lcp:[600,600,568,564,556],rr:[652.6,656.5,614.4,609.7,599.7]};
+const PR42={ttfb:[13.1,14,12.2,15.9,13.4],fcp:[262,270,256,276,264],lcp:[520,528,508,536,516],rr:[571.2,566,548.3,590.4,559.1]};
+const PR43={ttfb:[14.2,16.8,13.5,15.1,12.7],fcp:[296,318,290,302,288],lcp:[640,null,628,null,676],rr:[702.3,null,688,null,731.5]};
+let _id=0;const BYID={};
+function mk(meta,d){const run={...meta,id:'r'+(++_id),samples:d.rr.map((rr,i)=>({i,m:{ttfb:d.ttfb[i],fcp:d.fcp[i],lcp:d.lcp[i],rr}}))};BYID[run.id]=run;return run}
+let seed=11;const rnd=()=>{seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+const gauss=()=>{let u=0;while(!u)u=rnd();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*rnd())};
+/* ---------- calendar: 180 days of history, day 179 = today (Tue Dec 1 2026) ---------- */
+const TODAY=179,INC_DAY=165,dt=d=>new Date(2026,5,5+Math.floor(d)),dlab=d=>dt(d).toLocaleDateString('en-US',{month:'short',day:'numeric'}),dow=d=>dt(d).getDay(),wkend=d=>[0,6].includes(dow(d)),wdn=d=>dt(d).toLocaleDateString('en-US',{weekday:'short'});
+const hm=fr=>{const m=Math.round(fr*1440)%1440;return String(m/60|0).padStart(2,'0')+':'+String(m%60).padStart(2,'0')};
+const sha=()=>Math.floor(rnd()*0xfffffff).toString(16).padStart(7,'0');
+/* weekly rhythm, Sun..Sat: WF = share of users who open the report that day; PF = perf factor (idle capacity at weekends) */
+const WF=[.12,1.06,1.03,1,.97,.86,.17],PF=[.985,1.01,1.005,1,1,.995,.985];
+/* [id, name, DAU, loads per user, load σ, releases [name, prod deploy day, code level ms, PPE lead days], shared-DB incident factor, lab factor, capacity changes] */
+const DEF=[
+ ['ov','spaceparts-overview',230,1.35,.13,[['v0.7.0',-30,640,3],['v0.8.0',30,628,3],['v0.9.0',76,604,3],['v0.10.0',112,513,3],['v1.0.0',158,590,4],['v1.1.0',176,745,2]],1.75,.9,[[137,.9]]],
+ ['inv','spaceparts-inventory',95,2.4,.14,[['v2.2.0',-20,470,2],['v2.3.0',60,480,2],['v2.4.0',105,486,3],['v2.5.0',148,418,4]],1.6,.88,[]],
+ ['sales','spaceparts-sales-detail',420,1.05,.16,[['v3.0.0',-10,930,3],['v3.1.0',70,950,3],['v3.2.0',125,1078,2],['v3.3.0',153,1075,3],['v3.4.0',170,1072,4]],0,.86,[]],
+ ['pnl','finance-pnl',70,3.0,.13,[['v1.3.0',-15,1260,3],['v1.4.0',50,1240,3],['v1.5.0',118,1252,2],['v1.6.0',160,1095,3]],1.55,.9,[]],
+ ['ops','ops-live',300,1.1,.15,[['v0.6.0',-5,560,2],['v0.7.0',65,540,2],['v0.8.0',130,545,3],['v0.9.0',174,630,3]],0,.92,[]],
+ ['exec','exec-summary',55,3.6,.12,[['v0.9.0',-12,380,3],['v1.0.0',55,382,3],['v1.1.0',110,386,2],['v1.2.0',145,379,4],['v1.3.0',168,384,3]],0,.9,[]]];
+const ddep=(r,env)=>env==='prod'?r.prod:r.ppe;
+const relAtL=(rels,env,t)=>rels.filter(r=>ddep(r,env)<=t).at(-1)||rels[0];
+/* one row per calendar day: dau/mau exact (user id on every load); L = the ~10% of loads that carry a perf profile.
+   'prod' = the big user workspace; 'ppe' = 5 testers who mostly test in the days after a deploy */
+function sim(env,dauN,lpu,sd,rels,inc,cap){const tst=env==='ppe',P=tst?dauN:Math.round(dauN*2.3),pu=Array.from({length:P},()=>Math.min(.97,dauN/P*2*rnd())),last=new Array(P).fill(-99),days=[];
+ for(let d=-27;d<=TODAY;d++){const w=dow(d),burst=tst&&rels.some(r=>d>=r.ppe&&d<r.ppe+4),vis=[];
+  for(let u=0;u<P;u++)if(rnd()<(tst?(wkend(d)?.01:burst?.85:.035):pu[u]*WF[w])){vis.push(u);last[u]=d}
+  if(d<0)continue;const mau=last.filter(x=>x>d-28).length,loads=Math.round(vis.length*lpu*(.85+.3*rnd())),n=Math.max(0,Math.round(loads*.1+gauss()*Math.sqrt(loads*.09)));
+  const R=relAtL(rels,env,d+.5),capF=cap.filter(c=>d>=c[0]).reduce((a,c)=>a*c[1],1),lv=R.lv*(tst?1.08:capF)*PF[w]*(1+.012*gauss())*(inc&&!tst&&d===INC_DAY?inc:1);
+  const L=Array.from({length:n},()=>.3+rnd()*.55).sort((a,b)=>a-b).map(fr=>{const rr=+(lv*Math.exp(sd*gauss())).toFixed(1);
+   return{fr,ver:R.name,uid:(tst?'t-':'u-')+(vis.length?vis[Math.floor(rnd()*vis.length)]:0).toString(16).padStart(4,'0'),m:{rr,fcp:Math.round(rr*.45+gauss()*8),lcp:Math.round(rr*.9+gauss()*9),ttfb:+(10+rnd()*8).toFixed(1)}}});
+  days.push({d,dau:vis.length,mau,loads,L,ver:R.name})}
+ return days}
+function mkLab(rid,meta,lv,sd,failP=0){const rr=[0,1,2,3,4].map(()=>rnd()<failP?null:+(lv*Math.exp(sd*gauss())).toFixed(1));
+ return mk({report:rid,cache:'primed',mock:true,date:dlab(meta.day),...meta},{rr,ttfb:rr.map(()=>+(9+rnd()*7).toFixed(1)),fcp:rr.map(v=>Math.round((v??lv)*.45+gauss()*6)),lcp:rr.map(v=>v==null?null:Math.round(v*.9+gauss()*7))})}
+const REPS={},RIDS=[],LAB={};
+DEF.forEach(([id,name,dau,lpu,sd,rr,inc,labF,cap])=>{const rels=rr.map(([n,prod,lv,lead])=>({name:n,prod,ppe:prod-lead,lv}));
+ REPS[id]={id,name,rels,labF,env:{prod:{days:sim('prod',dau,lpu,sd,rels,inc,cap)},ppe:{days:sim('ppe',5,4,sd*.9,rels,0,[])}}};RIDS.push(id);
+ const runs=LAB[id]=[];
+ rels.forEach((r,i)=>{if(!i||r.ppe<3)return;const a=Math.max(0,rels[i-1].prod+1),b=Math.max(a,r.ppe-1),n=2+Math.floor(rnd()*2);
+  for(let k=0;k<n;k++){const day=Math.round(a+(b-a)*(k+.5)/n),s=sha();runs.push(mkLab(id,{env:'ci',name:`${r.name} · ${s} · CI main (mock)`,short:s,build:`main@${s}`,release:r.name,file:`eventhouse://rayfin-ci/${id}/${s}`,day},r.lv*labF,.045))}});
+ const lr=rels.at(-1),s=sha();runs.push(mkLab(id,{env:'local',name:`local · ${s} (uncommitted) · runs/ (mock)`,short:s,build:`${s}-dirty`,release:`local · ${s}*`,file:`runs/${s}.pulse.json`,day:TODAY},lr.lv*labF*.96,.05))});
+/* spaceparts-overview: the real beta.6 runs, PR #42 (faster), PR #43 (timeouts), local runs */
+const PRIMED_R=mk({report:'ov',env:'ci',name:'v1.1.0 · 3f2a9c1 · CI main · beta.6 primed (real)',short:'3f2a9c1',build:'main@3f2a9c1',release:'v1.1.0',cache:'primed',file:'spaceparts-primed.pulse.json',date:dlab(178),day:178,real:true},PRIMED);
+const COLD_R=mk({report:'ov',env:'local',name:'local · beta.6 cold cache (real)',short:'beta.6 cold',build:'main@3f2a9c1',release:'local · beta.6 cold',cache:'cold',file:'runs/spaceparts-cold.pulse.json',date:dlab(178),day:178,real:true},COLD);
+const P42=mk({report:'ov',env:'ci',name:'PR #42 · b81e0d4 (mock)',short:'b81e0d4',build:'pr-42@b81e0d4',release:'PR #42',cache:'primed',file:'eventhouse://rayfin-ci/ov/pr-42',date:dlab(177),day:177,mock:true},PR42);
+const P43=mk({report:'ov',env:'ci',name:'PR #43 · 77c0a12 (mock)',short:'77c0a12',build:'pr-43@77c0a12',release:'PR #43',cache:'primed',file:'eventhouse://rayfin-ci/ov/pr-43',date:dlab(176),day:176,mock:true},PR43);
+const prRun=(n,day,lv,fp)=>{const s=sha();return mkLab('ov',{env:'ci',name:`PR #${n} · ${s} (mock)`,short:s,build:`pr-${n}@${s}`,release:`PR #${n}`,file:`eventhouse://rayfin-ci/ov/pr-${n}`,day},lv,.04,fp)};
+LAB.ov.push(prRun(42,170,562),prRun(42,172,566),P42,prRun(43,173,694,.2),P43,PRIMED_R,COLD_R);
+const PROPEN={'ov|PR #42':170,'ov|PR #43':173};
+/* rayfin-ci and local runs/ are environments too: one row per day that has runs; no user ids */
+RIDS.forEach(rid=>['ci','local'].forEach(env=>{const by={};LAB[rid].filter(r=>r.env===env).forEach(r=>{const D=by[r.day]||(by[r.day]={d:r.day,dau:null,mau:null,loads:0,L:[]});
+  r.samples.forEach(s=>{D.loads++;D.L.push({fr:.06+(D.L.length%40)*.021,ver:r.release,uid:env==='ci'?'ci-agent':'you',m:s.m,run:r})})});
+ const days=Object.values(by).sort((a,b)=>a.d-b.d);days.forEach(D=>{const c={};D.L.forEach(L=>c[L.ver]=(c[L.ver]||0)+1);D.ver=Object.entries(c).sort((a,b)=>b[1]-a[1])[0][0]});REPS[rid].env[env]={days}}));
+const RB=[{rid:'ov',env:'prod',day:137,note:'moved capacity F64 → F128',by:'aldupler (mock)'}];
+const NAMES={rr:'Report ready',lcp:'Largest paint (LCP)',fcp:'First paint (FCP)',ttfb:'Server response (TTFB)'};
+const MET=[['rr','Report ready'],['lcp','LCP'],['fcp','FCP'],['ttfb','TTFB']],MK=[['ttfb','TTFB'],['fcp','FCP'],['lcp','LCP'],['rr','Report ready']];
+const ENVS=[{id:'prod',label:'rayfin-prod'},{id:'ppe',label:'rayfin-ppe'},{id:'ci',label:'rayfin-ci'},{id:'local',label:'local runs/',local:true}],LORD=['ci','ppe','prod','local'];
+const EL=e=>(ENVS.find(x=>x.id===e)||{label:e}).label,ENVC={prod:'#9cdcfe',ppe:'#d7ba7d',ci:'#4ec9b0',local:'#f0d58a'};
+const TH={fg:'#d4d4d4',muted:'#7a7a7a',grid:'#2d2d2d',net:'#5f8f9f',paint:'#8f7fc0',app:'#5b9be0',query:'#e0a84a',render:'#4fb08a',task:'#e0675a',warn:'#ff9f43',ghost:'#ffffff',marker:'#9fb0c0',chg:'#4b3f12',fe:'#c27bd9',se:'#d9a03f',rb:'#c792ea',dau:'#4ec9b0',rel:'#8a96a3',p90:'#ff7eb6'};
+const PAL=['#5b9be0','#4fb08a','#c792ea','#e0a84a','#e0675a','#7fdbca','#f0d58a'];
+/* ---------- helpers ---------- */
+const nm=v=>Math.abs(v)<100?Math.abs(v).toFixed(1):Math.round(Math.abs(v));
+const f=v=>v==null?'—':(v<0?'−':'')+nm(v)+' ms',fd=d=>(d<0?'▼ −':'▲ +')+nm(d)+' ms',pct=(d,b)=>(d<0?'−':'+')+Math.abs(d/b*100).toFixed(1)+'%';
+const fmtN=n=>Math.round(n).toLocaleString('en-US');
+const nice=x=>[1,2,5,10,20,25,50,100,200,250,500].find(s=>s>=x)||1000,niceMax=m=>[5,10,20,30,40,50,60,80,100,150,200,250,300,400,500,600,800,1000].find(x=>x>=m)||Math.ceil(m/500)*500;
+const med=a=>{const s=[...a].sort((x,y)=>x-y),h=s.length/2;return s.length?(s.length%2?s[(s.length-1)/2]:(s[h-1]+s[h])/2):0};
+const mean=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0,q=(s,p)=>s[Math.min(s.length-1,Math.max(0,Math.round(p*(s.length-1))))];
+const fails=r=>r.samples.filter(s=>s.m.rr==null).length;
+function st(run,k){const all=run.samples.map(s=>s.m[k]),v=all.filter(x=>x!=null).sort((a,b)=>a-b),n=v.length;return{v,n,total:all.length,p50:n?v[Math.ceil(n/2)-1]:null,min:v[0],max:v[n-1]}}
+function rep(run){const r=run.samples.filter(s=>s.m.rr!=null).sort((a,b)=>a.m.rr-b.m.rr);return r.length?r[Math.ceil(r.length/2)-1].i:0}
+/* ---------- versions: one group per version, one lane per environment label that has loads of that version ---------- */
+const laneOn=l=>l.env!=='local'||ui.mode==='local';
+const VGC={};
+function envRun(rid,env,ver,L){const id=`e${rid}|${ver}|${env}`,days=[...new Set(L.map(o=>o.D.d))];
+ return BYID[id]={id,report:rid,env,prod:true,short:`${ver} · ${EL(env)}`,name:`${ver} · ${EL(env)} · sampled loads`,build:ver,release:ver,cache:'real users',file:`eventhouse://${EL(env)}/${rid}`,date:days.length>1?`${dlab(days[0])} – ${dlab(days.at(-1))}`:dlab(days[0]),days,samples:L.map((o,i)=>({i,m:o.L.m,d:o.D.d,L:o.L}))}}
+function vgroups(rid){if(VGC[rid])return VGC[rid];const R=REPS[rid],M=new Map(),KO={rel:0,pr:1,local:2};
+ const add=(ver,kind)=>{if(!M.has(ver))M.set(ver,{key:`${rid}|${ver}`,rid,ver,kind,rel:R.rels.find(r=>r.name===ver)||null,opened:PROPEN[`${rid}|${ver}`],lanes:[]});return M.get(ver)};
+ R.rels.forEach(r=>add(r.name,'rel'));LAB[rid].forEach(r=>add(r.release,r.env==='local'?'local':/^PR /.test(r.release)?'pr':'rel'));
+ M.forEach(g=>LORD.forEach(env=>{let runs=[];
+  if(env==='ci'||env==='local')runs=LAB[rid].filter(r=>r.env===env&&r.release===g.ver);
+  else{const L=R.env[env].days.flatMap(D=>D.L.filter(x=>x.ver===g.ver).map(x=>({L:x,D})));if(L.length)runs=[envRun(rid,env,g.ver,L)]}
+  if(!runs.length)return;const days=[...new Set(runs.flatMap(r=>r.days||[r.day]))].sort((a,b)=>a-b);
+  g.lanes.push({key:`${g.key}|${env}`,rid,ver:g.ver,env,g,runs,first:days[0],last:days.at(-1),ndays:days.length,n:runs.reduce((a,r)=>a+r.samples.length,0)})}));
+ return VGC[rid]=[...M.values()].filter(g=>g.lanes.length).sort((a,b)=>KO[a.kind]-KO[b.kind]||(a.kind==='rel'?R.rels.indexOf(a.rel)-R.rels.indexOf(b.rel):a.lanes[0].first-b.lanes[0].first))}
+const groupsFor=rid=>vgroups(rid).filter(g=>g.lanes.some(laneOn)),lanesFor=rid=>groupsFor(rid).flatMap(g=>g.lanes.filter(laneOn));
+const G=key=>{for(const r of RIDS)for(const g of vgroups(r)){if(g.key===key)return g;const l=g.lanes.find(x=>x.key===key);if(l)return l}return null};
+const laneMed=(l,k)=>{const v=l.runs.flatMap(r=>st(r,k).v);return v.length?med(v):null};
+function verStart(rid,env,ver){const r=REPS[rid].rels.find(x=>x.name===ver);if(r&&(env==='prod'||env==='ppe'))return ddep(r,env);const l=vgroups(rid).find(g=>g.ver===ver)?.lanes.find(x=>x.env===env);return l?l.first:null}
+const verStarts=(rid,env)=>vgroups(rid).map(g=>({name:g.ver,d:verStart(rid,env,g.ver)})).filter(o=>o.d!=null);
+const perfDays=(rid,env)=>REPS[rid].env[env].days.filter(D=>D.L.length).length,hasUsers=(rid,env)=>REPS[rid].env[env].days.some(D=>D.dau!=null);
+const autoView=(rid,env)=>perfDays(rid,env)>=20?'ot':'ver',envView=(rid,env)=>ui.ev[`${rid}|${env}`]||autoView(rid,env);
+/* ---------- environment series. Day = median of that day's sampled loads, over the FULL history. Load = every sampled load in view (no limits of its own) ---------- */
+const SC={};
+function dayPts(rid,env,k){const key=[rid,env,k].join('|');if(SC[key])return SC[key];const pts=[];
+ REPS[rid].env[env].days.forEach(D=>{const v=D.L.map(L=>L.m[k]).filter(x=>x!=null).sort((a,b)=>a-b);if(!v.length)return;
+  pts.push({j:pts.length,t:D.d+.5,a:D.d,b:D.d+1,x:med(v),n:v.length,v,D,p10:q(v,.1),p25:q(v,.25),p75:q(v,.75),p90:q(v,.9),dau:D.dau,rel:D.ver})});
+ return SC[key]=pts}
+const loadPts=(rid,env,k,d0)=>REPS[rid].env[env].days.filter(D=>D.d>=d0).flatMap(D=>D.L.map((L,li)=>({t:D.d+L.fr,a:D.d,b:D.d+1,x:L.m[k],n:1,L,li,D,rel:L.ver,dau:D.dau}))).filter(p=>p.x!=null);
+/* ---------- XmR (Wheeler) on daily medians over the environment's full history: limits from the first ≤ 20 days of a stage, carried forward.
+   New stage only after 8 successive days on one side, snapped to the version start that began it (or a manual re-baseline). The range control only crops the view. ---------- */
+function limitsFrom(xs,fb){const mrs=xs.slice(1).map((x,j)=>Math.abs(x-xs[j])),mrm=mrs.length?med(mrs):(fb??0),w=3.145*mrm;let c=mean(xs);const keep=xs.filter(x=>Math.abs(x-c)<=w);if(keep.length)c=mean(keep);
+ return{center:c,mrm,unpl:c+w,lnpl:c-w,url:3.865*mrm,sigma:w/3,base:xs.length}}
+function findRun(pts,s,e,c,starts,tol){let sg=0,rs=s,cnt=0;
+ for(let j=s;j<e;j++){const g=Math.sign(pts[j].x-c);if(!g)continue;if(g!==sg){sg=g;rs=j;cnt=0}cnt++;
+  if(cnt===8&&rs>s){const lo=pts[rs].t-tol,cand=starts.filter(t=>pts[t].t>=lo&&t<rs+8&&t>=s+5&&e-t>=4).sort((a,b)=>Math.abs(a-rs)-Math.abs(b-rs))[0];if(cand!=null)return cand}}
+ return null}
+let XC={};
+function xmrD(rid,env,k){const key=[rid,env,k].join('|');if(XC[key])return XC[key];
+ const pts=dayPts(rid,env,k),N=pts.length,tol=7,starts=pts.filter((p,j)=>j&&pts[j-1].rel!==p.rel).map(p=>p.j);
+ const forced=RB.filter(r=>r.rid===rid&&r.env===env).map(r=>({r,j:pts.findIndex(p=>p.t>=r.day)})).filter(o=>o.j>0).sort((a,b)=>a.j-b.j);
+ const hasRun=(a,b,c)=>{let sg=0,n=0;for(let j=a;j<b;j++){const g=Math.sign(pts[j].x-c);if(!g)continue;if(g!==sg){sg=g;n=0}if(++n>=8)return true}return false};
+ const stages=[];let s=0,fb=null;
+ while(s<N){const fz=forced.find(o=>o.j>s);let e=fz?fz.j:N,L;
+  for(;;){let w=Math.min(s+20,e);L=limitsFrom(pts.slice(s,w).map(p=>p.x),fb);
+   if(hasRun(s,w,L.center)){const T=starts.filter(t=>t>=s+5&&t<w).reverse();for(const t of T){const L2=limitsFrom(pts.slice(s,t).map(p=>p.x),fb);w=t;L=L2;if(!hasRun(s,t,L2.center))break}}
+   const b=findRun(pts,s,e,L.center,starts,tol);if(b==null)break;e=b}
+  const man=forced.find(o=>o.j===s),S={...L,a:s,b:e,pts:pts.slice(s,e),atRel:starts.includes(s),manual:man?man.r:null};
+  S.shift=stages.length?S.center-stages.at(-1).center:null;stages.push(S);fb=S.mrm;s=e}
+ stages.forEach(S=>S.pts.forEach((p,i)=>{p.stage=S;p.mr=i?Math.abs(p.x-S.pts[i-1].x):null;p.sig=p.x>S.unpl||p.x<S.lnpl;p.mrsig=p.mr!=null&&p.mr>S.url}));
+ const rs=[0,...starts],rels=N?rs.map((j,i)=>{const P=pts.slice(j,rs[i+1]??N),sigs=P.filter(p=>p.sig).length,ss=stages.find(S=>S.a===j&&S.shift!=null&&!S.manual);
+  let run=0;const c=P[0].stage.center,sg=Math.sign(P.at(-1).x-c);for(let m=P.length-1;m>=0&&Math.sign(P[m].x-c)===sg;m--)run++;
+  return{rel:pts[j].rel,j,pts:P,med:med(P.map(p=>p.x)),sigs,stageStart:ss,run,pending:!!j&&!ss&&sigs>0&&sigs*2>=P.length}}):[];
+ rels.forEach((R,i)=>R.d=i?R.med-rels[i-1].med:null);
+ return XC[key]={pts,stages,rels,forced,rid,env,k,sub:{}}}
+const clearX=()=>{XC={}};
+/* a second series on the same stages (daily p90, daily p10–p90 spread): own limits from the first ≤ 20 days of each X stage */
+function subX(D,name,get){if(D.sub[name])return D.sub[name];const lim=D.stages.map(S=>limitsFrom(S.pts.slice(0,20).map(get))),at=new Map();
+ D.stages.forEach((S,i)=>S.pts.forEach(p=>{const y=get(p),L=lim[i];at.set(p,{y,L,hi:y>L.unpl,lo:y<L.lnpl})}));return D.sub[name]={lim,at}}
+const visStages=(D,d0)=>{const N=D.pts.length;return D.stages.map((S,i)=>({S,i,t0:S.a?D.pts[S.a].a:-1e9,tb:S.b>=N?TODAY+1:D.pts[S.b].a})).filter(s=>s.tb>d0).map(s=>({...s,ta:Math.max(d0,s.t0)}))};
+/* ---------- one load's timeline (real beta.6 span structure, scaled to the load's report-ready time) ---------- */
+function spans(smp){if(smp._sp)return smp._sp;const m=smp.m,rr=m.rr,s=(rr??686)/652.6;
+ const L=[{lane:'Server response',kind:'net',a:0,b:m.ttfb,label:'request → first byte'},{lane:'DOM interactive',kind:'net',a:m.ttfb,b:m.ttfb+12.9*s,label:'response → DOM interactive'},
+ {lane:'First contentful paint',kind:'paint',a:0,b:m.fcp,label:'navigation → first paint'},{lane:'Boot → layout',kind:'app',a:0,b:279.4*s,label:'navigation → layout ready'},
+ {lane:'KPIs',kind:'query',a:282.8*s,b:403.5*s,label:'waiting for data'},{lane:'KPIs',kind:'render',a:403.5*s,b:432.7*s,label:'rendering'},
+ {lane:'Trend',kind:'query',a:282.9*s,b:rr==null?null:569.8*s,label:'waiting for data'}];
+ if(rr!=null)L.push({lane:'Trend',kind:'render',a:569.8*s,b:rr,label:'rendering'});
+ [[128.1,251.1],[440.8,560.8]].concat(rr==null?[]:[[576.7,644.7]]).forEach(([a,b])=>L.push({lane:'Main thread busy',kind:'task',a:a*s,b:b*s,label:'one task ≥ 50 ms'}));
+ return smp._sp=L}
+const ENG=[['net',0,.13,'network · request'],['fe',.13,.24,'formula engine'],['se',.24,.77,'storage engine'],['fe',.77,.87,'formula engine'],['net',.87,1,'network · response']];
+const swatches=th=>[['query','Waiting for data'],['render','Rendering'],['app','App boot'],['net','Network'],['fe','Formula engine (future)'],['se','Storage engine (future)'],['task','Main thread busy (≥ 50 ms task)']].map(([k,n])=>`<span><i class="sw" style="background:${th[k]}"></i>${n}</span>`).join('');
+/* ---------- calendar renderers (shared x: calX). Weekends lightly shaded so the weekly rhythm stays visible ---------- */
+const calX=(d0,W,LW,RP)=>t=>LW+(t-d0)/(TODAY+1-d0)*(W-LW-RP);
+function wkBg(X,d0,y1,y2){let g='';for(let d=d0;d<=TODAY;d++){if(!wkend(d)||(dow(d)===0&&d>d0))continue;const b=Math.min(TODAY+1,dow(d)===6?d+2:d+1);
+ g+=`<rect x="${X(d)}" y="${y1}" width="${X(b)-X(d)}" height="${Math.max(0,y2-y1)}" fill="#ffffff" opacity=".045" pointer-events="none"/>`}return g}
+function dateAxis(X,d0,y1,y2,yl,th,lab=true){const r=TODAY+1-d0;let g='';
+ for(let d=d0;d<=TODAY;d++){const day=r<=7;if(!day&&(dow(d)!==1||(r>60&&Math.round((TODAY-d)/7)%2)))continue;
+  g+=`<line x1="${X(d)}" x2="${X(d)}" y1="${y1}" y2="${y2}" stroke="${th.grid}" stroke-dasharray="2 3"/>`;
+  if(lab)g+=`<text x="${day?X(d+.5):X(d)+2}" y="${yl}" fill="${th.muted}" font-size="10" text-anchor="${day?'middle':'start'}">${day?wdn(d)+' ':''}${dlab(d)}</text>`}
+ return g}
+const yGrid=(LW,W,RP,Y,lo,hi,step,th,fs=10)=>{let g='';for(let v=lo;v<=hi+1e-9;v+=step)g+=`<line x1="${LW}" x2="${W-RP}" y1="${Y(v)}" y2="${Y(v)}" stroke="${th.grid}"/><text x="${LW-6}" y="${Y(v)+3.5}" fill="${th.muted}" font-size="${fs}" text-anchor="end">${Math.round(v)}</text>`;return g};
+function ydom(vals,nt){vals=vals.filter(v=>v!=null&&isFinite(v));if(!vals.length)vals=[0,1];let lo=Math.min(...vals),hi=Math.max(...vals);if(hi-lo<1)hi=lo+1;const step=nice((hi-lo)/nt);
+ lo=Math.floor(lo/step)*step;hi=Math.ceil(hi/step)*step;return[lo,hi,step]}
+function stack(W,parts){let y=0,g='';parts.forEach(p=>{g+=`<g transform="translate(0,${y})">${p.g}</g>`;y+=p.h});return`<svg viewBox="0 0 ${W} ${y}" width="100%" style="display:block">${g}</svg>`}
+const dayTip=(p,env)=>`${wdn(p.a)} ${dlab(p.a)} · ${EL(env)} · ${p.rel}\nmedian ${f(p.x)} · p10–p90 ${f(p.p10)} – ${f(p.p90)}\nperf n=${p.n} sampled${p.D.dau!=null?` of ${fmtN(p.D.loads)} loads (10%)`:' lab loads'}${p.n<5?' · low n (hollow)':''}${p.D.dau!=null?`\nusage ${fmtN(p.D.dau)} users (exact)`:''}${p.mr!=null?`\nMR ${f(p.mr)}`:''}`;
+const loadTip=(p,env,k)=>`${wdn(p.a)} ${dlab(p.a)} ${hm(p.L.fr)} · ${EL(env)} · ${p.rel} · ${p.L.uid}\n${NAMES[k]} ${f(p.x)} (one sampled load)`;
+const dot=(x,y,r,col,hollow,extra='')=>`<circle cx="${x}" cy="${y}" r="${r}" fill="${hollow?'#1e1e1e':col}" stroke="${col}" stroke-width="${hollow?1.4:0}" ${extra}/>`;
+/* environment XmR on calendar time (Day = daily medians, full-history limits; Load = every sampled load with the Day stage lines as context). Returns {g,h,X,Y} */
+function txmr(o){const th=TH,{rid,env,k,range}=o,gl=o.grain==='load',vc=!gl&&o.variant==='C',D=xmrD(rid,env,k),W=o.W||1000,H=o.H||220,MH=gl?0:(o.MH||0),LW=o.LW??52,RP=o.RP??14,cp=!!o.compact,top=cp?26:40,d0=TODAY-range+1,X=calX(d0,W,LW,RP);
+ const VS=visStages(D,d0),P=D.pts.filter(p=>p.a>=d0),LP=gl||vc?loadPts(rid,env,k,d0):[],BOT=H+(MH?MH+16:0),AX=o.axis===false?0:14,sel=o.sel;
+ if(!P.length&&!LP.length)return{g:`<text x="${LW}" y="${top}" fill="${th.muted}" font-size="11">${o.label||EL(env)} · no sampled loads in view</text>`,h:BOT+AX,X,Y:()=>top};
+ const ls=LP.map(p=>p.x).sort((a,b)=>a-b),lim=VS.flatMap(s=>[s.S.unpl,Math.max(0,s.S.lnpl)]);
+ let vals=gl?[ls[0],q(ls,.99)]:P.map(p=>p.x);if(vc)vals=vals.concat(P.map(p=>p.p90),[q(ls,.98)]);
+ const[lo,hi,step]=o.yd||ydom(vals.concat(lim),cp?3:6),Y=v=>top+(hi-Math.max(lo,Math.min(hi,v)))/(hi-lo)*(H-top-4);
+ const mrHi=Math.max(1,...P.map(p=>p.mr||0),...VS.map(s=>s.S.url))*1.08,M0=H+16,MY=v=>M0+(1-Math.min(v,mrHi)/mrHi)*(MH-6);
+ const gname=gl?'every sampled load · day-grain stage lines for context · no limits or flags at this grain':vc?'daily median · faint dots = every sampled load · pink = daily p90':'daily median of sampled loads';
+ let g=`<text x="${LW}" y="${cp?9:10}" fill="${th.muted}" font-size="10" letter-spacing=".06em">${(o.label||`${NAMES[k]} · ${EL(env)} · ${gname}`).toUpperCase()}</text>`,fg='';
+ if(!cp)g+=`<text x="${W-RP}" y="10" fill="${th.muted}" font-size="9.5" text-anchor="end">limits from full history · ${D.pts.length} days</text>`;
+ if(MH)g+=`<text x="${LW}" y="${M0-4}" fill="${th.muted}" font-size="10" letter-spacing=".06em">MOVING RANGE · MR = |xᵢ − xᵢ₋₁| BETWEEN DAILY MEDIANS</text>`;
+ g+=wkBg(X,d0,top-8,BOT)+yGrid(LW,W,RP,Y,lo,hi,step,th)+dateAxis(X,d0,top-8,BOT,BOT+12,th,AX>0);
+ let lastRx=-99,row=0;verStarts(rid,env).forEach(r=>{if(r.d<d0||r.d>TODAY)return;const x=X(r.d);row=x-lastRx<64?1-row:0;lastRx=x;
+  g+=`<line x1="${x}" x2="${x}" y1="${cp?12:14}" y2="${BOT}" stroke="${th.rel}" stroke-dasharray="1 3"/><text x="${x+3}" y="${(cp?20:24)-(cp?0:row*10)}" fill="${th.rel}" font-size="10">${r.name}</text>`});
+ VS.forEach(({S,i,t0,ta,tb})=>{const a=X(ta),b=X(tb),col=S.manual?th.rb:S.shift>0?th.task:th.render,lo2=gl?'.45':'1';
+  if(i%2)g+=`<rect x="${a}" y="${top-6}" width="${b-a}" height="${BOT-top+6}" fill="${th.fg}" opacity=".03"/>`;
+  if(i&&t0>=d0){g+=`<line x1="${a}" x2="${a}" y1="${top-8}" y2="${BOT}" stroke="${col}" stroke-width="1.5" stroke-opacity="${lo2}" ${S.manual?'stroke-dasharray="5 3"':''}/>`;
+   if(!gl&&(!cp||b-a>70))fg+=`<text x="${a+4}" y="${top+(cp?6:4)}" fill="${col}" font-size="10.5" font-weight="700" paint-order="stroke" stroke="#1e1e1e" stroke-width="3">${S.manual?`⟲ re-baseline ${fd(S.shift)}`:`${fd(S.shift)}`}${cp?'':' · new limits'}<title>${S.manual?`manual re-baseline · ${dlab(S.manual.day)} · "${S.manual.note}" · ${S.manual.by}`:`sustained shift (8 days in a row) at ${S.pts[0].rel}`}</title></text>`}
+  g+=`<line x1="${a+1}" x2="${b-1}" y1="${Y(S.center)}" y2="${Y(S.center)}" stroke="${th.fg}" stroke-opacity="${gl?.35:.55}"/>`;
+  [S.unpl,S.lnpl].forEach(v=>g+=`<line x1="${a+1}" x2="${b-1}" y1="${Y(v)}" y2="${Y(v)}" stroke="${th.query}" stroke-opacity="${lo2}" stroke-dasharray="4 3"/>`);
+  const SP=S.pts.filter(p=>p.a>=d0);
+  if(!gl)g+=`<polyline points="${SP.map(p=>X(p.t)+','+Y(p.x)).join(' ')}" fill="none" stroke="${th.app}" stroke-opacity=".6" stroke-width="1.3"/>`;
+  if(MH){g+=`<line x1="${a+1}" x2="${b-1}" y1="${MY(S.url)}" y2="${MY(S.url)}" stroke="${th.query}" stroke-dasharray="4 3"/><line x1="${a+1}" x2="${b-1}" y1="${MY(S.mrm)}" y2="${MY(S.mrm)}" stroke="${th.fg}" stroke-opacity=".35"/>`;
+   g+=`<polyline points="${SP.filter(p=>p.mr!=null).map(p=>X(p.t)+','+MY(p.mr)).join(' ')}" fill="none" stroke="${th.muted}" stroke-width="1.1"/>`}});
+ D.forced.forEach(o2=>{const t=D.pts[o2.j].a;if(t<d0)return;g+=`<text x="${X(t)-3}" y="${BOT-3}" fill="${th.rb}" font-size="12" text-anchor="end">⟲<title>re-baseline · "${o2.r.note}"</title></text>`});
+ if(!gl){let pi=0;D.rels.forEach(R=>{if(!R.pending||R.pts.at(-1).a<d0)return;const py=pi++%2?top+10:H-8,a=X(Math.max(d0,R.pts[0].a)),b=X(R.pts.at(-1).b);
+  g+=`<rect x="${a+1}" y="${top-4}" width="${Math.max(2,b-a-2)}" height="${H-top}" fill="none" stroke="${th.warn}" stroke-dasharray="5 3" stroke-width="1.3"/>`;
+  fg+=`<text x="${b-4}" y="${py}" fill="${th.warn}" font-size="10.5" font-weight="700" text-anchor="end" paint-order="stroke" stroke="#1e1e1e" stroke-width="3">pending ${R.d>0?'△':'▽'} ${nm(R.d)} · ${Math.min(R.run,8)}/8<title>${R.rel}: ${R.sigs} of ${R.pts.length} days outside limits; 8 days in a row on one side confirm a new stage</title></text>`})}
+ if(vc){LP.forEach(p=>g+=`<circle cx="${X(p.t)}" cy="${Y(p.x)}" r="1.4" fill="${th.app}" opacity=".22"/>`);
+  VS.forEach(({S})=>{const SP=S.pts.filter(p=>p.a>=d0);if(SP.length)g+=`<polyline points="${SP.map(p=>X(p.t)+','+Y(p.p90)).join(' ')}" fill="none" stroke="${th.p90}" stroke-width="1.3" stroke-opacity=".85"/>`})}
+ if(gl){const pr=LP.length>1500?1.4:LP.length>400?1.9:2.6;
+  LP.forEach(p=>{const id=`L${p.a}.${p.li}`,on=sel===id;fg+=`<circle data-pt="${rid}|${env}|${id}" cx="${X(p.t)}" cy="${Y(p.x)}" r="${on?pr+3:pr}" fill="${on?th.fg:th.app}" fill-opacity="${on?1:.6}"><title>${loadTip(p,env,k)}\nclick: inspect · open timeline</title></circle>`})}
+ else{const pr=cp?2.6:3.6;
+  P.forEach(p=>{const x=X(p.t),y=Y(p.x),id='j'+p.j,on=sel===id,col=p.sig?th.task:th.app,tip=`${dayTip(p,env)}${p.sig?'\noutside limits':''}\nclick: inspect · re-baseline here`;
+   fg+=dot(x,y,on?pr+2.5:pr,col,p.n<5,`data-pt="${rid}|${env}|${id}"`).replace('/>',`>${on?'':''}<title>${tip}</title></circle>`);
+   if(on)fg+=`<circle cx="${x}" cy="${y}" r="${pr+5}" fill="none" stroke="${th.fg}" stroke-width="1.5"/>`;
+   if(!cp)fg+=`<circle data-pt="${rid}|${env}|${id}" cx="${x}" cy="${y}" r="9" fill="transparent"><title>${tip}</title></circle>`;
+   if(MH&&p.mr!=null)fg+=`<circle cx="${x}" cy="${MY(p.mr)}" r="2.4" fill="${p.mrsig?th.task:th.muted}"/>`})}
+ return{g:g+fg,h:BOT+AX,X,Y,top,H}}
+/* within-day panel (variants A, B, D, E): one column per day under the X chart, same calendar x */
+function wday(o,v){const th=TH,{rid,env,k,range}=o,D=xmrD(rid,env,k),W=o.W||1000,H=o.H||160,LW=o.LW??52,RP=o.RP??14,top=26,d0=TODAY-range+1,X=calX(d0,W,LW,RP),VS=visStages(D,d0),P=D.pts.filter(p=>p.a>=d0),cw=X(d0+1)-X(d0),bw=Math.max(2,Math.min(14,cw*.55));
+ if(!P.length)return{g:'',h:0};const sel=o.sel;
+ const TT={A:'WITHIN-DAY SPREAD · P90 − P10 OF EACH DAY\'S SAMPLED LOADS · OWN UPPER LIMIT',B:'WITHIN DAY · EVERY SAMPLED LOAD · ○ DAILY MEDIAN · PINK = DAILY P90 · DASHED = X-CHART LIMITS',D:'WITHIN DAY · EVERY SAMPLED LOAD · PINK = DAILY P90 WITH ITS OWN XMR LIMITS',E:'WITHIN DAY · BOX P25–P75 · WHISKERS P10–P90 · DOTS = LOADS ABOVE P90 · DASHED = X-CHART UCL'};
+ const LP=v!=='A'?loadPts(rid,env,k,d0):[],ls=LP.map(p=>p.x).sort((a,b)=>a-b),SX=v==='A'?subX(D,'spread',p=>p.p90-p.p10):v==='D'?subX(D,'p90',p=>p.p90):null,sy=p=>SX.at.get(p);
+ let vals;
+ if(v==='A')vals=[0,...P.map(p=>sy(p).y),...VS.map(s=>SX.lim[s.i].unpl)];
+ else{vals=[ls[0],q(ls,.985),...P.map(p=>p.p90)];if(v==='B')vals.push(...VS.flatMap(s=>[s.S.unpl,Math.max(0,s.S.lnpl)]));if(v==='E')vals.push(...VS.map(s=>s.S.unpl));if(v==='D')vals.push(...VS.flatMap(s=>[SX.lim[s.i].unpl,Math.max(0,SX.lim[s.i].lnpl)]))}
+ const[lo,hi,step]=ydom(vals,3),Y=y=>top+(hi-Math.max(lo,Math.min(hi,y)))/(hi-lo)*(H-top-4);
+ let g=`<text x="${LW}" y="10" fill="${th.muted}" font-size="10" letter-spacing=".06em">${TT[v]}</text>`+wkBg(X,d0,top-8,H)+yGrid(LW,W,RP,Y,lo,hi,step,th)+dateAxis(X,d0,top-8,H,0,th,false),fg='';
+ VS.forEach(({S,i,t0,ta,tb})=>{const a=X(ta),b=X(tb),SP=S.pts.filter(p=>p.a>=d0),hl=(y,col,dash,op=1)=>`<line x1="${a+1}" x2="${b-1}" y1="${Y(y)}" y2="${Y(y)}" stroke="${col}" stroke-opacity="${op}" ${dash?'stroke-dasharray="4 3"':''}/>`;
+  if(i&&t0>=d0)g+=`<line x1="${a}" x2="${a}" y1="${top-8}" y2="${H}" stroke="${S.manual?th.rb:S.shift>0?th.task:th.render}" stroke-opacity=".6"/>`;
+  if(v==='A'){const L=SX.lim[i];g+=hl(L.center,th.fg,0,.55)+hl(L.unpl,th.query,1)+`<polyline points="${SP.map(p=>X(p.t)+','+Y(sy(p).y)).join(' ')}" fill="none" stroke="${th.app}" stroke-opacity=".6" stroke-width="1.3"/>`}
+  if(v==='B')g+=hl(S.center,th.fg,0,.35)+hl(S.unpl,th.query,1)+hl(S.lnpl,th.query,1);
+  if(v==='E')g+=hl(S.unpl,th.query,1);
+  if(v==='D'){const L=SX.lim[i];g+=hl(L.center,th.p90,0,.4)+hl(L.unpl,th.p90,1)+(L.lnpl>lo?hl(L.lnpl,th.p90,1):'')}
+  if(v!=='A'&&SP.length)fg+=`<polyline points="${SP.map(p=>X(p.t)+','+Y(p.p90)).join(' ')}" fill="none" stroke="${th.p90}" stroke-width="1.3" stroke-opacity=".9"/>`});
+ if(v==='B'||v==='D')LP.forEach(p=>g+=`<circle cx="${X(p.t)}" cy="${Y(p.x)}" r="1.5" fill="${th.app}" opacity="${LP.length>1500?.22:.35}"/>`);
+ if(v==='E'){const byDay=new Map(P.map(p=>[p.a,p]));LP.forEach(p=>{const dp=byDay.get(p.a);if(dp&&p.x>dp.p90)g+=`<circle cx="${X(p.a+.5)}" cy="${Y(p.x)}" r="1.6" fill="${th.app}" opacity=".5"/>`})}
+ P.forEach(p=>{const x=X(p.t),id='j'+p.j,on=sel===id,lowN=p.n<5;let extra='';
+  if(v==='A'){const s=sy(p);extra=`\nspread p90 − p10 ${f(s.y)} · limit ${f(s.L.unpl)}${s.hi?' · above':''}`;fg+=dot(x,Y(s.y),on?5:3.2,s.hi?th.task:th.app,lowN)}
+  if(v==='B')fg+=dot(x,Y(p.x),on?5:3,th.fg,lowN);
+  if(v==='D'){const s=sy(p);extra=`\np90 ${f(p.p90)} · p90 limits ${f(s.L.lnpl)} – ${f(s.L.unpl)}${s.hi||s.lo?' · outside':''}`;fg+=dot(x,Y(p.p90),on?5:3.2,s.hi||s.lo?th.task:th.p90,lowN)}
+  if(v==='E'){g+=`<line x1="${x}" x2="${x}" y1="${Y(p.p10)}" y2="${Y(p.p90)}" stroke="${th.app}" stroke-opacity="${lowN?.4:.7}"/><rect x="${x-bw/2}" y="${Y(p.p75)}" width="${bw}" height="${Math.max(1,Y(p.p25)-Y(p.p75))}" fill="${lowN?'none':th.app}" fill-opacity=".22" stroke="${th.app}" stroke-opacity="${lowN?.5:.75}" ${lowN?'stroke-dasharray="2 2"':''}/>`;
+   fg+=`<line x1="${x-bw/2}" x2="${x+bw/2}" y1="${Y(p.x)}" y2="${Y(p.x)}" stroke="${p.sig?th.task:th.fg}" stroke-width="${on?3:1.8}" stroke-opacity="${lowN?.6:1}"/>`}
+  if(v!=='A'&&v!=='D')extra=`\np90 ${f(p.p90)}`;
+  fg+=`<rect data-pt="${rid}|${env}|${id}" x="${X(p.a)}" y="${top-6}" width="${Math.max(2,cw)}" height="${H-top+6}" fill="${on?'#2b6ca3':'transparent'}" fill-opacity="${on?.18:0}"><title>${dayTip(p,env)}${extra}\nclick: inspect</title></rect>`});
+ return{g:g+fg,h:H}}
+/* usage: DAU (exact distinct users) on the same calendar x */
+function noUsers(o){const th=TH,W=o.W||1000,LW=o.LW??52,RP=o.RP??14,d0=TODAY-o.range+1,X=calX(d0,W,LW,RP),cp=!!o.cp;
+ return{g:`<text x="${LW}" y="${cp?10:14}" fill="${th.muted}" font-size="${cp?9:10}" letter-spacing=".06em">${EL(o.env).toUpperCase()} · NO USER IDS (LAB RUNS) · NO DAU</text>`+(o.axis?dateAxis(X,d0,cp?14:20,cp?14:20,cp?26:32,th,true):''),h:(cp?16:22)+(o.axis?14:0)}}
+function dauP(o){const th=TH,E=REPS[o.rid].env[o.env],d0=TODAY-o.range+1,ds=E.days.filter(D=>D.d>=d0),W=o.W||1000,H=o.H||60,LW=o.LW??52,RP=o.RP??14,X=calX(d0,W,LW,RP),top=o.cp?12:14,mx=niceMax(Math.max(1,...ds.map(D=>D.dau))),Y=v=>top+(1-v/mx)*(H-top-2),last=E.days.at(-1);
+ let g=wkBg(X,d0,top,H)+(o.cp?'':`<text x="${LW}" y="9" fill="${th.muted}" font-size="10" letter-spacing=".06em">${EL(o.env).toUpperCase()} USAGE · DAU = DISTINCT USER IDS / DAY · EXACT, UNSAMPLED</text><text x="${W-RP}" y="9" fill="${th.dau}" font-size="10.5" text-anchor="end">MAU ${fmtN(last.mau)} <tspan fill="${th.muted}">(rolling 28 d distinct)</tspan></text>`);
+ g+=`<line x1="${LW}" x2="${W-RP}" y1="${Y(0)}" y2="${Y(0)}" stroke="${th.grid}"/>`+(o.cp?`<text x="${LW}" y="9" fill="${th.dau}" font-size="9">DAU <tspan fill="${th.muted}">· exact users/day · max ${mx}</tspan></text>`:`<text x="${LW-6}" y="${Y(mx)+7}" fill="${th.muted}" font-size="9.5" text-anchor="end">${mx}</text>`);
+ g+=`<path d="M${X(d0)},${Y(0)} ${ds.map(D=>`L${X(D.d+.5)},${Y(D.dau)}`).join(' ')} L${X(TODAY+1)},${Y(0)} Z" fill="${th.dau}" opacity=".16"/><polyline points="${ds.map(D=>X(D.d+.5)+','+Y(D.dau)).join(' ')}" fill="none" stroke="${th.dau}" stroke-width="1.2"/>`;
+ ds.forEach(D=>g+=`<rect x="${X(D.d)}" y="${top}" width="${X(D.d+1)-X(D.d)}" height="${H-top}" fill="transparent"><title>${wdn(D.d)} ${dlab(D.d)} · ${EL(o.env)}\nDAU ${D.dau} users (exact) · MAU ${fmtN(D.mau)}\nperf n=${D.L.length} sampled of ${fmtN(D.loads)} loads</title></rect>`);
+ if(o.axis)g+=dateAxis(X,d0,H,H,H+12,th,true);
+ return{g,h:H+(o.axis?14:0)}}
+/* ---------- version lanes: grouped by version, one lane per environment label; every load a dot on a ms axis ---------- */
+const prevLane=l=>{const gs=vgroups(l.rid).filter(g=>g.kind==='rel'),i=gs.indexOf(l.g),c=(i<0?gs:gs.slice(0,i)).filter(g=>g.lanes.some(x=>x.env===l.env)).at(-1);return c&&c.lanes.find(x=>x.env===l.env)};
+const KIND={rel:'release',pr:'pull request',local:'local build'};
+function vlanes(o){const th=TH,k=o.k||'rr',W=o.W||1000,LW=o.LW??210,RP=o.RP??110,RH=o.RH||30,HH=20,sel=o.sel,wide=W>=500,rows=[];
+ if(o.groups)o.groups.forEach(g=>{rows.push({h:g});g.lanes.filter(laneOn).forEach(l=>rows.push({l}))});else o.lanes.forEach((l,i)=>rows.push({l,lab:o.labs&&o.labs[i]}));
+ const LS=rows.filter(r=>r.l).map(r=>r.l),all=LS.flatMap(l=>l.runs.flatMap(r=>st(r,k).v)).sort((a,b)=>a-b);if(!all.length)return'<p class="dim">no loads</p>';
+ const lo=o.zero?0:Math.floor(q(all,.003)*.96/10)*10,hi=o.max||Math.ceil(q(all,.997)*1.03/10)*10,X=t=>LW+(Math.max(lo,Math.min(hi,t))-lo)/(hi-lo)*(W-LW-RP),step=o.step||nice((hi-lo)/(wide?8:3));
+ let y=o.title?20:4,g=o.title?`<text x="0" y="11" fill="${th.muted}" font-size="10" letter-spacing=".08em">${o.title}</text>`:'',fg='',prev=null;const y0=y,Ht=y0+rows.reduce((a,r)=>a+(r.h?HH:RH),0);
+ for(let t=Math.ceil(lo/step)*step;t<=hi;t+=step)g+=`<line x1="${X(t)}" x2="${X(t)}" y1="${y0}" y2="${Ht}" stroke="${th.grid}"/>`+(o.noAxis?'':`<text x="${X(t)}" y="${Ht+13}" fill="${th.muted}" font-size="10" text-anchor="middle">${t}${t===Math.ceil(lo/step)*step?' ms':''}</text>`);
+ rows.forEach(r=>{if(r.h){const gr=r.h,ls=gr.lanes.filter(laneOn);
+   g+=`<rect data-lane="${gr.key}" x="0" y="${y+2}" width="${W}" height="${HH-3}" fill="${sel===gr.key?'#094771':'#29292b'}"><title>${gr.ver}: click to inspect this version</title></rect><text data-lane="${gr.key}" x="4" y="${y+14}" fill="${th.fg}" font-size="11.5" font-weight="700">${gr.ver}</text>`;
+   if(wide)g+=`<text x="${LW}" y="${y+14}" fill="${th.muted}" font-size="10">${KIND[gr.kind]}${gr.opened!=null?` · opened ${dlab(gr.opened)}`:''} · first seen ${ls.map(l=>`<tspan fill="${ENVC[l.env]}">${EL(l.env)}</tspan> ${dlab(verStart(gr.rid,l.env,gr.ver)??l.first)}`).join(' · ')}${gr.lanes.some(l=>l.runs.some(x=>x.real))?' · <tspan fill="#8fe0a8">real beta.6</tspan>':''}</text>`;
+   y+=HH;return}
+  const l=r.l,cy=y+RH/2,md=laneMed(l,k),big=l.n>60,col=ENVC[l.env],lx=o.groups?14:0,lab=r.lab||(o.groups?EL(l.env):`${l.ver} · ${EL(l.env)}`),lab2=l.runs[0].prod?`${fmtN(l.n)} sampled loads · ${l.ndays} day${l.ndays>1?'s':''}`:`${l.runs.length} run${l.runs.length>1?'s':''} · ${l.n} loads${l.ndays>1?` · ${l.ndays} days`:''}`;
+  if(sel===l.key)g+=`<rect x="0" y="${y+1}" width="${W}" height="${RH-2}" fill="#094771" opacity=".45"/>`;else if(o.envHL===l.env)g+=`<rect x="0" y="${y+1}" width="${W}" height="${RH-2}" fill="#ffffff" opacity=".035"/>`;
+  g+=`<rect data-lane="${l.key}" x="0" y="${y}" width="${LW-6}" height="${RH}" fill="transparent"><title>${l.ver} · ${EL(l.env)}: click to inspect · shift+click another lane to compare</title></rect>`;
+  g+=`<line x1="${LW}" x2="${W-RP}" y1="${cy}" y2="${cy}" stroke="${th.grid}" stroke-width="2"/><text data-lane="${l.key}" x="${lx}" y="${wide?cy-2:cy+4}" fill="${col}" font-size="11.5" font-weight="${o.envHL===l.env?700:500}">${lab}</text>`+(wide?`<text data-lane="${l.key}" x="${lx}" y="${cy+11}" fill="${th.muted}" font-size="9.5">${lab2}</text>`:'');
+  let xc=0;l.runs.forEach((rn,ri)=>{const jit=l.runs.length>1&&!big?((ri%5)-2)*2.2:0;
+   rn.samples.forEach(s=>{const v=s.m[k];if(v==null){fg+=`<text data-sel="${rn.id},${s.i}" x="${W-RP-4-9*xc++}" y="${cy+4}" fill="${th.task}" font-size="12" text-anchor="end">×<title>${rn.short} load ${s.i+1}: timed out (15 s)</title></text>`;return}
+    const so=o.selLoad&&o.selLoad.id===rn.id&&o.selLoad.i===s.i;
+    if(so)fg+=`<circle data-sel="${rn.id},${s.i}" cx="${X(v)}" cy="${cy+jit}" r="6" fill="${th.fg}"/>`;
+    else if(big)g+=`<circle data-sel="${rn.id},${s.i}" cx="${X(v)}" cy="${cy+((s.i*37)%11-5)*Math.min(1.1,RH/30)}" r="1.5" fill="${col}" opacity=".3"/>`;
+    else g+=`<circle data-sel="${rn.id},${s.i}" cx="${X(v)}" cy="${cy+jit}" r="2.6" fill="${col}" opacity=".6"><title>${rn.short} · ${rn.date} · load ${s.i+1}: ${f(v)} · click to open its timeline</title></circle>`});
+   const m=st(rn,k).p50;if(l.runs.length>1&&m!=null)g+=`<circle data-run="${rn.id}" cx="${X(m)}" cy="${cy+jit}" r="3.8" fill="none" stroke="${rn.real?'#8fe0a8':col}" stroke-width="1.4"><title>run ${rn.short} · ${rn.date}${rn.real?' · real beta.6':''}\nmedian ${f(m)} · click: open run</title></circle>`});
+  if(md!=null)fg+=`<line x1="${X(md)}" x2="${X(md)}" y1="${cy-RH/2+5}" y2="${cy+RH/2-4}" stroke="${th.fg}" stroke-width="2.5"><title>${l.ver} · ${EL(l.env)} median ${f(md)} (n=${l.n})</title></line><text x="${X(md)}" y="${cy-RH/2+5}" fill="${th.fg}" font-size="9.5" text-anchor="middle" dy="-1" paint-order="stroke" stroke="#1e1e1e" stroke-width="3">${Math.round(md)}</text>`;
+  if(!o.noDelta&&md!=null){const pl=o.delta?null:prevLane(l),pm=o.delta?prev:pl&&pl!==l?laneMed(pl,k):null;
+   fg+=`<text x="${W-RP+8}" y="${cy-1}" fill="${th.fg}" font-size="11" font-weight="600">${pm!=null?fd(md-pm):f(md)}</text>`+(pm!=null&&!o.delta?`<text x="${W-RP+8}" y="${cy+10}" fill="${th.muted}" font-size="9">vs ${pl.ver}</text>`:'')}
+  if(md!=null)prev=md;y+=RH});
+ return`<svg viewBox="0 0 ${W} ${Ht+(o.noAxis?4:18)}" width="100%" style="display:block">${g}${fg}</svg>`}
+const strip2=(R,k,th,W=190)=>{const v=R.flatMap(r=>st(r,k).v);if(!v.length)return'';let lo=Math.min(...v),hi=Math.max(...v);const pad=(hi-lo)*.08||1;lo-=pad;hi+=pad;const X=t=>4+(t-lo)/(hi-lo)*(W-30);let g='';
+ R.forEach((r,ri)=>{const y=7+ri*12,s=st(r,k);let j=0;g+=`<line x1="4" x2="${W-26}" y1="${y}" y2="${y}" stroke="${th.grid}"/>`;
+  r.samples.forEach(sm=>{const x=sm.m[k];if(x==null){g+=`<text data-sel="${r.id},${sm.i}" x="${W-22+j++*7}" y="${y+4}" fill="${th.task}" font-size="11">×<title>${r.short} load ${sm.i+1}: timed out</title></text>`;return}
+   g+=`<circle data-sel="${r.id},${sm.i}" cx="${X(x)}" cy="${y}" r="3" fill="${ri===R.length-1?th.app:th.muted}" opacity=".8"><title>${r.short} load ${sm.i+1}: ${f(x)}</title></circle>`});
+  if(s.p50!=null)g+=`<line x1="${X(s.p50)}" x2="${X(s.p50)}" y1="${y-5}" y2="${y+5}" stroke="${th.fg}" stroke-width="2"/>`});
+ return`<svg width="${W}" height="${R.length*12+3}" style="display:block">${g}</svg>`};
+/* one pooled pseudo-run per lane (all its loads) for compare tables / Gantt */
+const MERGED={};function merged(l){if(MERGED[l.key])return MERGED[l.key];const r0=l.runs.at(-1);let i=0;
+ const run={id:'m'+l.key,report:l.rid,env:l.env,prod:!!r0.prod,short:`${l.ver} · ${EL(l.env)}`,name:`${l.ver} · ${EL(l.env)} · ${l.runs.length>1?l.runs.length+' runs pooled':r0.prod?'sampled loads':'1 run'}`,build:r0.prod?l.ver:l.runs.length>2?`${l.runs.length} builds · latest ${r0.build}`:l.runs.map(r=>r.build).join(' · '),release:l.ver,cache:r0.cache,file:l.runs.length>1?`${l.runs.length} files`:r0.file,date:l.ndays>1?`${dlab(l.first)} – ${dlab(l.last)}`:dlab(l.first),
+  samples:l.runs.flatMap(r=>r.samples.map(s=>({i:i++,m:s.m,from:r})))};BYID[run.id]=run;return MERGED[l.key]=run}
+function cmpTable(R,th,o={}){const[b,c]=R;
+ return`<table class="ct"><tr><th>Metric</th><th class="n">${b.short}</th><th class="n">${c.short}</th><th class="n">Δ median</th><th class="n">Δ %</th><th>ranges</th><th class="n">finished</th>${o.strips?'<th>every load</th>':''}</tr>`+MET.map(([k])=>{
+  const sb=st(b,k),sc=st(c,k),d=sc.p50-sb.p50,sep=sc.max<sb.min||sc.min>sb.max;
+  return`<tr><td>${NAMES[k]}</td><td class="n">${f(sb.p50)}</td><td class="n">${f(sc.p50)}</td><td class="n" style="font-weight:600">${fd(d)}</td><td class="n">${pct(d,sb.p50)}</td><td class="dim">${sep?'separated':'overlap'}</td><td class="n">${sb.n}/${sb.total} · ${sc.n}/${sc.total}${sc.n<sc.total||sb.n<sb.total?` <span style="color:${th.task}">✕</span>`:''}</td>${o.strips?`<td>${strip2(R,k,th)}</td>`:''}</tr>`}).join('')+'</table>'}
+function runTable(r,th){return`<table class="ct"><tr><th>Metric</th><th class="n">median</th><th class="n">min</th><th class="n">max</th><th class="n">done</th></tr>`+MET.map(([k,n])=>{const s=st(r,k);
+ return`<tr><td>${n}</td><td class="n">${f(s.p50)}</td><td class="n">${f(s.min)}</td><td class="n">${f(s.max)}</td><td class="n">${s.n}/${s.total}${s.n<s.total?` <span style="color:${th.task}">✕</span>`:''}</td></tr>`}).join('')+'</table>'}
+const COND=r=>({report:REPS[r.report].name,environment:EL(r.env),source:r.prod?'real users · perf profile on 10% of loads':r.env==='local'?'runs/ folder · localhost only':'CI suite · Eventhouse (mock)',build:r.build,release:r.release,cache:r.cache,browser:r.prod?'mixed (real users)':'Edge 159',viewport:r.prod?'mixed':'1440×900',loads:r.samples.length,evidence:r.prod?'real user loads':r.real?'real beta.6 synthetic':'synthetic lab (mock)'});
+function condTable(R,th){const C=R.map(COND);return`<table class="ct"><tr><th></th>${R.map(r=>`<th style="white-space:normal">${r.short.replace(' · ','<br>')}</th>`).join('')}</tr>`+Object.keys(C[0]).map(k=>{const v=C.map(c=>c[k]),diff=R.length>1&&new Set(v).size>1;
+ return`<tr style="${diff?`background:${th.chg}`:''}"><td>${diff?'≠ ':''}${k}</td>${v.map(x=>`<td>${x}</td>`).join('')}</tr>`}).join('')+'</table>'}
+function stageTable(D,d0,th){const VS=visStages(D,d0);if(!VS.length)return'<p class="dim">no sampled days</p>';
+ return`<table class="ct"><tr><th>#</th><th>starts</th><th class="n">days</th><th class="n">limits from</th><th class="n">center</th><th class="n">limits</th><th class="n">shift</th><th class="n">outside · in view</th></tr>`+VS.map(({S,i})=>{const p0=S.pts[0],sg=S.pts.filter(p=>p.sig),sv=sg.filter(p=>p.a>=d0).length;
+ return`<tr><td>${i+1}</td><td>${S.manual?`<span style="color:${th.rb}">⟲ ${dlab(S.manual.day)} · ${S.manual.note}</span>`:i?`${p0.rel} · ${dlab(p0.a)}`:`history start · ${dlab(p0.a)}`}${p0.a<d0?' <span class="dim">(before view)</span>':''}</td><td class="n">${S.pts.length}</td><td class="n">first ${S.base} days</td><td class="n">${f(S.center)}</td><td class="n">${f(S.lnpl)} – ${f(S.unpl)}</td><td class="n">${S.shift==null?'—':fd(S.shift)+' ('+pct(S.shift,S.center-S.shift)+')'}</td><td class="n" style="color:${sg.length?th.task:th.muted}">${sg.length?`${sg.length} · ${sv}`:'—'}</td></tr>`}).join('')+'</table>'}
+function relTable(D,d0,th){const RS=D.rels.filter(R=>R.pts.at(-1).a>=d0);if(!RS.length)return'<p class="dim">none</p>';
+ return`<table class="ct"><tr><th>Version</th><th>first seen (${EL(D.env)})</th><th class="n">days</th><th class="n">median of days</th><th class="n">Δ vs prev</th><th>limits</th><th class="n">outside</th></tr>`+RS.map(R=>{const S=R.stageStart,dd=verStart(D.rid,D.env,R.rel)??R.pts[0].a,lk=`${D.rid}|${R.rel}|${D.env}`;
+ return`<tr ${G(lk)?`data-lane="${lk}" class="${ui.lane===lk?'hl':''}"`:''}><td>${R.rel}</td><td>${dlab(dd)}${dd<d0?' <span class="dim">(before view)</span>':''}</td><td class="n">${R.pts.length}</td><td class="n">${f(R.med)}</td><td class="n">${R.d==null?'—':fd(R.d)}</td><td>${S?`<b style="color:${S.shift>0?th.task:th.render}">shift → new limits</b>`:R.pending?`<span style="color:${th.warn}">pending · run ${Math.min(R.run,8)}/8</span>`:'<span class="dim">carried forward</span>'}</td><td class="n">${R.sigs||'—'}</td></tr>`}).join('')+'</table>'}
+function spanTable(sm,th){return`<table class="ct"><tr><th>Lane</th><th>Interval</th><th class="n">Start</th><th class="n">End</th><th class="n">Duration</th></tr>`+spans(sm).map((s,ix)=>`<tr data-span="${ix}" style="${String(ui.span).split('.')[0]===String(ix)?`background:${th.chg}`:''}"><td>${s.lane}</td><td>${s.label}</td><td class="n">${f(s.a)}</td><td class="n">${s.b==null?'never':f(s.b)}</td><td class="n">${s.b==null?'—':f(s.b-s.a)}</td></tr>`).join('')+'</table>'}
+const DAX={KPIs:`EVALUATE\nSUMMARIZECOLUMNS(\n  'Date'[Fiscal Year],\n  "Revenue", [Total Revenue],\n  "Margin %", [Margin %],\n  "Units", [Units Shipped])`,Trend:`EVALUATE\nSUMMARIZECOLUMNS(\n  'Date'[Month],\n  'Part'[Category],\n  "Revenue", [Total Revenue])`};
+function qbox(s,hl){const d=s.b==null?null:s.b-s.a,row=(k,n,v)=>`<tr class="${hl===k?'on':''}"><td>${n}</td><td class="n">${d==null?'—':f(d*v)}</td></tr>`;
+ return`<h3>Query execution<span class="tg fut">future · needs engine logs · mock</span></h3><div class="fut-box">Not captured today. Needs workspace monitoring or a trace session matched to this load.<pre>${DAX[s.lane]}</pre>
+ <table class="ct">${row('eng','engine duration',.74)}${row('fe','formula engine',.21)}${row('se','storage engine',.53)}<tr><td>SE queries · cache hits</td><td class="n">4 · 3</td></tr>${row('cpu','CPU time',1.9)}<tr><td>rows returned</td><td class="n">${s.lane==='KPIs'?3:48}</td></tr>${row('net','network + client',.26)}</table></div>`}
+function spanDetail(sm,id,th){const S=spans(sm);
+ if(typeof id==='string'&&id.includes('.')){const[ix,j]=id.split('.').map(Number),s=S[ix],E=ENG[j];if(!s||!E||s.b==null)return'';const a=s.a+(s.b-s.a)*E[1],b=s.a+(s.b-s.a)*E[2];
+  return`<h3>Engine segment<span class="tg fut">future · mock</span></h3><table class="ct"><tr><td>visual</td><td>${s.lane}</td></tr><tr><td>segment</td><td><i class="sw" style="background:${th[E[0]]}"></i>${E[3]}</td></tr><tr><td>start</td><td>${f(a)}</td></tr><tr><td>end</td><td>${f(b)}</td></tr><tr><td>duration</td><td>${f(b-a)} · ${Math.round((E[2]-E[1])*100)}% of the wait</td></tr></table>`+qbox(s,E[0])}
+ const s=S[id];if(!s)return'';
+ let h=`<h3>Span</h3><table class="ct"><tr><td>lane</td><td>${s.lane}</td></tr><tr><td>interval</td><td>${s.label}</td></tr><tr><td>start</td><td>${f(s.a)}</td></tr><tr><td>end</td><td>${s.b==null?'never (timed out)':f(s.b)}</td></tr><tr><td>duration</td><td>${s.b==null?'—':f(s.b-s.a)}</td></tr></table>`;
+ if(s.kind==='query')h+=qbox(s,null);
+ if(s.kind==='task')h+=`<p class="note">One uninterrupted main-thread task of at least 50 ms (script, style/layout or paint). Reported by the browser's Long Tasks API for the whole page, so it isn't attributed to a single visual.</p>`;
+ return h}
+/* Run-tab Gantt with level of detail: collapsed = Network, App boot, one row per visual (waiting + rendering);
+   expanded visual = waiting split into network / formula engine / storage engine (future); main-thread lane behind a toggle */
+const VIS=['KPIs','Trend'];
+function gantt2(o){const th=TH,W=o.W||1000,LW=o.LW||170,RH=o.RH||24,RP=o.RP??16,smp=o.run.samples[o.idx],sp=spans(smp),gh=o.ghost?spans(o.ghost.run.samples[o.ghost.idx]):[],exp=o.exp||{},mt=!!o.mt,rail=o.rail?[o.run]:[];
+ let max=o.max;if(!max){const e=[...sp,...gh].map(s=>s.b).filter(v=>v!=null);rail.forEach(r=>r.samples.forEach(s=>s.m.rr!=null&&e.push(s.m.rr)));MK.forEach(([k])=>smp.m[k]!=null&&e.push(smp.m[k]));max=Math.ceil(Math.max(...e)*1.06/100)*100}
+ const X=t=>LW+t/max*(W-LW-RP);let y=40,g='',lab='';const ly={};
+ if(rail.length){lab+=`<text x="0" y="${y+2}" fill="${th.muted}" font-size="10" letter-spacing=".08em">REPORT READY · EVERY LOAD OF THIS RUN</text>`;y+=8;
+  rail.forEach(r=>{const cy=y+RH/2;let k=0;lab+=`<text x="0" y="${cy+4}" fill="${th.fg}" font-size="12">${r.short}</text>`;g+=`<line x1="${LW}" x2="${W-RP}" y1="${cy}" y2="${cy}" stroke="${th.grid}"/>`;
+   r.samples.forEach(s=>{const on=o.idx===s.i;if(s.m.rr==null)g+=`<text data-sel="${r.id},${s.i}" x="${W-RP-4-12*k++}" y="${cy+5}" fill="${th.task}" font-size="15" text-anchor="end">×<title>load ${s.i+1}: timed out</title></text>`;
+    else g+=`<circle data-sel="${r.id},${s.i}" cx="${X(s.m.rr)}" cy="${cy}" r="${on?7:5}" fill="${th.app}" stroke="${on?th.fg:'none'}" stroke-width="2"><title>load ${s.i+1}: ${f(s.m.rr)} · click to open</title></circle>`});y+=RH});y+=14;g+=`<line x1="0" x2="${W}" y1="${y-7}" y2="${y-7}" stroke="${th.grid}"/>`}
+ const rows=[['Network',['Server response','DOM interactive']],['App boot',['Boot → layout']],...VIS.map(v=>[v,[v],v])];
+ rows.forEach(([n,lanes,vis])=>{lanes.forEach(l=>ly[l]=y);
+  lab+=vis?`<text data-lod="${vis}" x="0" y="${y+RH/2+4}" fill="${th.fg}" font-size="12">${exp[vis]?'▾':'▸'} ${vis} <tspan fill="${th.muted}" font-size="10">visual</tspan><title>expand/collapse level of detail</title></text>`:`<text x="0" y="${y+RH/2+4}" fill="${th.fg}" font-size="12">${n}</text>`;y+=RH;
+  if(vis&&exp[vis]){const qi=sp.findIndex(s=>s.lane===vis&&s.kind==='query'),qs=sp[qi];
+   lab+=`<text x="14" y="${y+RH/2+2}" fill="#f0c674" font-size="10">↳ waiting for data · future</text><text x="14" y="${y+RH/2+13}" fill="#bba" font-size="9">needs engine logs · mock</text>`;
+   if(qs.b==null)g+=`<text x="${X(qs.a)+4}" y="${y+RH/2+4}" fill="${th.muted}" font-size="10">no engine data · query never returned</text>`;
+   else ENG.forEach(([kd,a,b,name],j)=>{const s0=qs.a+(qs.b-qs.a)*a,s1=qs.a+(qs.b-qs.a)*b,id=qi+'.'+j,on=o.span===id;
+    g+=`<rect data-span="${id}" x="${X(s0)}" y="${y+5}" width="${Math.max(1.5,X(s1)-X(s0))}" height="${RH-8}" fill="${th[kd]}" fill-opacity=".75" stroke="${on?th.fg:'#f0c674'}" stroke-width="${on?2:.8}" stroke-dasharray="${on?'':'3 2'}"><title>${vis} · ${name} (future · mock): ${f(s0)} → ${f(s1)} (${f(s1-s0)}) · click for query detail</title></rect>`});
+   y+=RH+4}});
+ y+=6;const tasks=sp.map((s,ix)=>({s,ix})).filter(t=>t.s.kind==='task');ly['Main thread busy']=y;
+ lab+=`<text data-mt="1" x="0" y="${y+RH/2+4}" fill="${th.fg}" font-size="12">${mt?'▾':'▸'} Main thread busy<title>browser Long Tasks API · page-level</title></text>`;
+ if(!mt)g+=`<text data-mt="1" x="${LW+4}" y="${y+RH/2+4}" fill="${th.muted}" font-size="10.5">${tasks.length} tasks ≥ 50 ms · page-level (Long Tasks API) · click ▸ to show</text>`;y+=RH;
+ const H=y+4,step=max>1200?200:100;let ticks='',mk='';
+ for(let t=0;t<=max;t+=step)ticks+=`<line x1="${X(t)}" x2="${X(t)}" y1="34" y2="${H}" stroke="${th.grid}"/><text x="${X(t)}" y="${H+14}" fill="${th.muted}" font-size="10" text-anchor="middle">${t}${t?'':' ms'}</text>`;
+ gh.forEach(s=>{if(s.b==null||ly[s.lane]==null||s.kind==='task'&&!mt)return;g+=`<rect x="${X(s.a)}" y="${ly[s.lane]+3}" width="${Math.max(1.5,X(s.b)-X(s.a))}" height="${RH-6}" fill="none" stroke="${th.ghost}" stroke-opacity=".6" stroke-dasharray="3 2"/>`});
+ sp.forEach((s,ix)=>{if(ly[s.lane]==null||s.kind==='task'&&!mt)return;const top=ly[s.lane]+5,h=RH-10,on=o.span===ix,sk=on?` stroke="${th.fg}" stroke-width="2"`:'';
+  if(s.b==null){g+=`<rect data-span="${ix}" x="${X(s.a)}" y="${top}" width="${X(max)-X(s.a)}" height="${h}" fill="${th[s.kind]}" opacity=".35"${sk}/><text x="${X(max)-4}" y="${top+h-2}" fill="${th.fg}" font-size="10" text-anchor="end">no data before 15 s timeout →</text>`;return}
+  g+=`<rect data-span="${ix}" x="${X(s.a)}" y="${top}" width="${Math.max(1.5,X(s.b)-X(s.a))}" height="${h}" rx="2" fill="${th[s.kind]}"${sk}><title>${s.lane} · ${s.label}: ${f(s.a)} → ${f(s.b)} (${f(s.b-s.a)}) · click for detail</title></rect>`});
+ MK.forEach(([k,n],j)=>{const v=smp.m[k];if(v==null)return;mk+=`<line x1="${X(v)}" x2="${X(v)}" y1="${j%2?22:10}" y2="${H}" stroke="${th.marker}" stroke-dasharray="4 3" pointer-events="none"/><text x="${X(v)+3}" y="${j%2?30:18}" fill="${th.marker}" font-size="10.5" font-weight="500">${n} ${f(v)}</text>`});
+ return`<svg viewBox="0 0 ${W} ${H+20}" width="100%" style="display:block">${ticks}${g}${mk}${lab}</svg>`}
+/* ---------- All reports: small-multiple cards on ONE shared calendar axis; each report follows its environment's view ---------- */
+function allCards(c){const W=520;
+ return`<div class="cards">${RIDS.map(rid=>{const E=REPS[rid].env[c.env],last=E.days.at(-1),pd=perfDays(rid,c.env),hu=hasUsers(rid,c.env);let body,stat;
+  if(envView(rid,c.env)==='ot'){const D=xmrD(rid,c.env,c.k),L=D.stages.at(-1),pend=D.rels.filter(R=>R.pending&&R.pts.at(-1).a>=TODAY-c.range+1).length;
+   const x=txmr({...c,grain:'day',rid,W,H:120,LW:40,RP:8,compact:true,axis:false,label:`${NAMES[c.k]} · ${EL(c.env)} · daily median`,sel:null}),u=hu?dauP({rid,env:c.env,range:c.range,W,H:42,LW:40,RP:8,cp:true,axis:true}):noUsers({rid,env:c.env,range:c.range,W,LW:40,RP:8,cp:true,axis:true});
+   stat=`<span>${L?`center ${Math.round(L.center)} · ${Math.round(L.lnpl)}–${f(L.unpl)}`:'no data'}${pend?` · <span style="color:${TH.warn}">${pend} pending</span>`:''}</span><span class="dim">Over time · ${pd} days of data</span>`;body=stack(W,[x,u])}
+  else{const LS=groupsFor(rid).map(g=>g.lanes.find(l=>l.env===c.env)).filter(Boolean).slice(-4);
+   stat=`<span>latest ${LS.length} versions · ${NAMES[c.k]}</span><span class="dim">Versions · ${pd} days of data</span>`;body=LS.length?vlanes({lanes:LS,labs:LS.map(l=>l.ver),k:c.k,W,LW:110,RP:80,RH:30,sel:ui.lane}):'<p class="dim">no loads</p>'}
+  return`<div class="card"><div class="ch"><b data-rep="${rid}" class="lnk">${REPS[rid].name}</b><span>${hu&&last?`MAU <b style="color:${TH.dau}">${fmtN(last.mau)}</b> <span class="dim">28 d distinct</span>`:'<span class="dim">no user ids</span>'}</span></div>
+   <div class="cs">${stat}</div>${body}</div>`}).join('')}</div>`}
+/* ---------- Trend: Over time (X → MR → within-day panel → DAU, then versions in view) or Versions ---------- */
+const VARS=[['A','Spread chart','third panel = daily p90 − p10 as one value per day, with its own upper limit · no load dots'],
+ ['B','Every load + X limits','within-day panel = every load, ○ daily median, pink daily p90, X-chart UCL/LCL'],
+ ['C','Merged into X','no third panel · faint every-load dots + pink p90 line drawn behind the X chart'],
+ ['D','Every load + p90 limit','within-day panel = every load + daily p90 with its own XmR limits (tail as a second process)'],
+ ['E','Box per day','within-day panel = box p25–p75, whiskers p10–p90, dots above p90, X-chart UCL']];
+function trendOT(c){const W=1000,dv=c.grain==='day',x=txmr({...c,W,H:dv&&ui.v==='C'?260:220,MH:dv?64:0,axis:false,variant:ui.v}),parts=[x];
+ if(dv&&ui.v!=='C')parts.push({g:`<line x1="0" x2="${W}" y1="5" y2="5" stroke="#333"/>`,h:12},wday({...c,W,H:160},ui.v));
+ parts.push({g:`<line x1="0" x2="${W}" y1="5" y2="5" stroke="#333"/>`,h:12},hasUsers(c.rid,c.env)?dauP({...c,W,H:60,axis:true}):noUsers({...c,W,axis:true}));
+ const d0=TODAY-c.range+1,GR=groupsFor(c.rid).filter(g=>g.lanes.some(l=>laneOn(l)&&l.last>=d0));
+ return stack(W,parts)+`<div class="ph"><span>Versions in view · one lane per environment · ${NAMES[c.k]} · ms axis</span><span>bar = median · right: Δ vs previous version, same environment</span></div>`+vlanes({groups:GR,k:c.k,W,envHL:c.env,sel:ui.lane})}
+function verTable(c,GR){const th=TH,LS=GR.map(g=>g.lanes.find(l=>l.env===c.env)).filter(Boolean);
+ return`<table class="ct"><tr><th>Version</th><th>first seen</th><th>last seen</th><th class="n">days</th><th class="n">loads</th><th class="n">median</th><th class="n">p10 – p90</th><th class="n">Δ vs prev</th></tr>`+LS.map(l=>{const v=l.runs.flatMap(r=>st(r,c.k).v).sort((a,b)=>a-b),md=laneMed(l,c.k),pl=prevLane(l),pm=pl&&pl!==l?laneMed(pl,c.k):null;
+  return`<tr data-lane="${l.key}" class="${ui.lane===l.key?'hl':''}"><td>${l.ver}</td><td>${dlab(l.first)}</td><td>${dlab(l.last)}</td><td class="n">${l.ndays}</td><td class="n">${fmtN(l.n)}</td><td class="n">${f(md)}</td><td class="n">${v.length?`${f(q(v,.1))} – ${f(q(v,.9))}`:'—'}</td><td class="n">${pm!=null?`${fd(md-pm)} <span class="dim">vs ${pl.ver}</span>`:'—'}</td></tr>`}).join('')+'</table>'}
+function trendVer(c){const GR=groupsFor(c.rid).filter(g=>g.lanes.some(l=>l.env===c.env));
+ return`<div class="ph"><span>${EL(c.env)} · versions · every load · ${NAMES[c.k]} · ms axis</span><span>other environments of the same version alongside</span></div>`+vlanes({groups:GR,k:c.k,W:1000,envHL:c.env,sel:ui.lane})+`<h3>Versions · ${EL(c.env)}</h3>`+verTable(c,GR)}
+/* ---------- shell (shared) ---------- */
+const defCmp=rid=>rid==='ov'?['ov|v1.1.0|ci','ov|PR #42|ci']:lanesFor(rid).filter(l=>l.env==='ci').slice(-2).map(l=>l.key);
+const ui={v:'A',s:'all',view:'all',rep:'ov',env:'prod',range:30,grain:'day',k:'rr',mode:'db',ev:{},lane:null,pt:null,cmp:defCmp('ov'),csel:null,run:null,span:null,exp:{},mt:false,rbErr:false};
+const STATES={all:{label:'All reports',view:'all'},trend:{label:'Trend · rayfin-prod · 30d',view:'trend'},trend7:{label:'Trend · 7d',view:'trend',range:7},trend90:{label:'Trend · 90d',view:'trend',range:90},
+ load:{label:'Trend · 7d · Load grain',view:'trend',range:7,grain:'load'},ppe:{label:'rayfin-ppe · auto view',view:'trend',env:'ppe'},ci:{label:'rayfin-ci · auto view',view:'trend',env:'ci'},
+ local:{label:'Localhost · local runs/',view:'trend',mode:'local',env:'local'},compare:{label:'Compare · PR #42 vs v1.1.0',view:'compare'},
+ run:{label:'Run · collapsed',view:'run'},runx:{label:'Run · expanded + engine',view:'run',exp:{KPIs:true,Trend:true},span:'4.2'}};
+function reset(){const s=STATES[ui.s];Object.assign(ui,{view:s.view,rep:'ov',env:s.env||'prod',range:s.range||30,grain:s.grain||'day',k:'rr',mode:s.mode||'db',ev:{},lane:null,pt:null,cmp:defCmp('ov'),csel:null,
+ run:{id:PRIMED_R.id,i:rep(PRIMED_R)},span:s.span??null,exp:{...(s.exp||{})},mt:false,rbErr:false})}
+const ctx=()=>({rid:ui.rep,env:ui.env,k:ui.k,range:ui.range,grain:ui.grain,sel:ui.pt&&ui.pt.rid===ui.rep&&ui.pt.env===ui.env?ui.pt.id:null});
+const seg=(attr,cur,opts)=>`<span class="seg">${opts.map(([v,n])=>`<button class="${String(cur)===String(v)?'on':''}" data-${attr}="${v}">${n}</button>`).join('')}</span>`;
+const envsOn=()=>ENVS.filter(e=>!e.local||ui.mode==='local');
+function ctrlBar(all){const rid=ui.rep,ev=envView(rid,ui.env),pd=perfDays(rid,ui.env),man=!!ui.ev[`${rid}|${ui.env}`];
+ return`<div class="bar"><span><span class="lb">environment</span>${seg('env',ui.env,envsOn().map(e=>[e.id,e.label]))}</span>`+
+ (all?'':`<span>${seg('ev',ev,[['ot','Over time'],['ver','Versions']])} <span class="dim" title="default: Over time when the environment has ≥ 20 days with sampled loads, else Versions">${pd} days of data${man?' · chosen':''}</span></span>`)+
+ (all||ev==='ot'?`<span><span class="lb">range</span>${seg('range',ui.range,[[7,'7d'],[30,'30d'],[90,'90d']])}</span>`:'')+
+ (!all&&ev==='ot'?`<span><span class="lb">grain</span>${seg('grain',ui.grain,[['day','Day'],['load','Load']])}</span>`:'')+
+ `<span>${MET.map(([k,n])=>`<button class="chip ${ui.k===k?'on':''}" data-k="${k}">${n}</button>`).join('')}</span></div>`}
+const pLoad=(rid,env,id)=>{const[d,li]=id.slice(1).split('.').map(Number),Dd=REPS[rid].env[env].days.find(x=>x.d===d);return Dd&&Dd.L[li]?{d,L:Dd.L[li],D:Dd}:null};
+function prodLoadRun(rid,env,d,L){const id=`p${rid}${env}${d}_${Math.round(L.fr*1e4)}`;if(BYID[id])return BYID[id];
+ return BYID[id]={id,report:rid,env,prod:true,short:'one load',name:`${EL(env)} load · ${dlab(d)} ${hm(L.fr)} · user ${L.uid}`,build:L.ver,release:L.ver,cache:'real users',file:`eventhouse://${EL(env)}/${rid}`,date:dlab(d),samples:[{i:0,m:L.m}]}}
+const rbBox=(P,day,th)=>`<h3>Re-baseline here</h3><textarea id="rbnote" placeholder="Required note: why do limits restart here? e.g. moved capacity F64 → F128"></textarea>${ui.rbErr?'<div class="err">A note is required.</div>':''}
+ <button class="btn" data-rbadd="1">⟲ Re-baseline ${EL(P.env)} at ${dlab(day)}</button><p class="note">Starts a new stage on this day; limits come from its next ≤ 20 days.</p>`;
+function ptInsp(th){const P=ui.pt,D=xmrD(P.rid,P.env,ui.k);
+ if(P.id[0]==='L'){const o=pLoad(P.rid,P.env,P.id);if(!o)return'';const{d,L}=o,dp=D.pts.find(p=>p.a===d),S=dp&&dp.stage;
+  return`<h3>Load · ${EL(P.env)}</h3><div class="kv"><span>time</span><span>${wdn(d)} ${dlab(d)} ${hm(L.fr)}</span><span>version</span><span>${L.ver}</span><span>${NAMES[ui.k]}</span><span>${f(L.m[ui.k])}</span><span>user</span><span>${L.uid}</span>
+   <span>day median</span><span>${dp?`${f(dp.x)} · n=${dp.n}`:'—'}</span><span>day limits</span><span>${S?`${f(S.lnpl)} – ${f(S.unpl)}`:'—'}</span><span>signal</span><span class="dim">none at Load grain (context only)</span></div>
+   <button class="btn sec" data-openload="1">Open this load's timeline ▸</button>`+rbBox(P,d,th)}
+ const p=D.pts[+P.id.slice(1)];if(!p)return'';const S=p.stage,sx=ui.grain==='day'&&ui.v==='A'?subX(D,'spread',z=>z.p90-z.p10).at.get(p):ui.grain==='day'&&ui.v==='D'?subX(D,'p90',z=>z.p90).at.get(p):null;
+ return`<h3>Day · ${EL(P.env)}</h3><div class="kv"><span>day</span><span>${wdn(p.a)} ${dlab(p.a)}</span><span>version</span><span>${p.rel}</span><span>median</span><span>${f(p.x)}</span><span>p10 – p90</span><span>${f(p.p10)} – ${f(p.p90)}</span><span>p25 – p75</span><span>${f(p.p25)} – ${f(p.p75)}</span>
+  <span>perf n</span><span>${p.n} sampled${p.D.dau!=null?` of ${fmtN(p.D.loads)} loads`:' lab loads'}${p.n<5?` <span style="color:${th.warn}">· low n (hollow)</span>`:''}</span>${p.D.dau!=null?`<span>usage</span><span>${fmtN(p.D.dau)} users (exact)</span>`:''}
+  <span>MR</span><span>${p.mr==null?'— (stage start)':f(p.mr)}</span><span>stage</span><span>${D.stages.indexOf(S)+1} · ${f(S.lnpl)} – ${f(S.unpl)}</span><span>signal</span><span>${p.sig?'<b class="fail">outside limits</b>':'<span class="dim">none</span>'}</span>
+  ${sx?`<span>${ui.v==='A'?'spread p90−p10':'p90'}</span><span>${f(sx.y)} · limit ${f(sx.L.unpl)}${sx.hi?' <b class="fail">above</b>':sx.lo?' <b class="fail">below</b>':''}</span>`:''}</div>`+rbBox(P,p.a,th)}
+function laneInsp(x,th){if(x.lanes){const ls=x.lanes.filter(laneOn);
+  return`<h3>Version · ${x.ver}</h3><div class="dim">${REPS[x.rid].name} · ${KIND[x.kind]}${x.opened!=null?` · opened ${dlab(x.opened)}`:''}</div>${vlanes({groups:[x],k:ui.k,W:290,LW:84,RP:8,RH:28,noDelta:true})}
+  <table class="ct"><tr><th>environment</th><th class="n">loads</th><th class="n">days</th><th class="n">median</th></tr>${ls.map(l=>`<tr data-lane="${l.key}"><td class="lnk">${EL(l.env)}</td><td class="n">${fmtN(l.n)}</td><td class="n">${l.ndays}</td><td class="n">${f(laneMed(l,ui.k))}</td></tr>`).join('')}</table><p class="note">shift+click two lanes to compare.</p>`}
+ const l=x;return`<h3>Lane · ${l.ver} · ${EL(l.env)}</h3><div class="dim">${REPS[l.rid].name} · ${l.ndays} day${l.ndays>1?'s':''} · ${dlab(l.first)}${l.last>l.first?' – '+dlab(l.last):''}</div>${vlanes({lanes:[l],labs:[EL(l.env)],k:ui.k,W:290,LW:84,RP:8,RH:30,noDelta:true})}`+
+  (l.runs[0].prod?`<p class="note">${fmtN(l.n)} sampled real-user loads pooled · click a dot to open its timeline.</p>`:`<table class="ct">${l.runs.map(r=>`<tr data-run="${r.id}"><td class="lnk">${r.short}${r.real?' <span class="tg real">real</span>':''}</td><td>${r.date}</td><td class="n">${f(st(r,ui.k).p50)}${fails(r)?` <span class="fail">${fails(r)}✕</span>`:''}</td></tr>`).join('')}</table>`)+`<p class="note">shift+click another lane to compare.</p>`}
+function srcInsp(){const rid=ui.rep,E=REPS[rid].env,cnt=e=>E[e].days.reduce((a,D)=>a+D.L.length,0),ld=e=>E[e].days.reduce((a,D)=>a+D.loads,0);
+ return`<h3>Data source · ${ui.mode==='local'?'Localhost':'Database'} <span class="tg mock">mock</span></h3><div class="kv">${envsOn().map(e=>`<span style="color:${ENVC[e.id]}">${e.label}</span><span>${hasUsers(rid,e.id)?`${fmtN(ld(e.id))} loads · ${fmtN(cnt(e.id))} profiled (10%)`:`${LAB[rid].filter(r=>r.env===e.id).length} runs · ${fmtN(cnt(e.id))} loads`} · ${perfDays(rid,e.id)} days</span>`).join('')}
+ <span>labels</span><span class="dim">free-form · default = Fabric workspace name logged on each event</span><span>usage</span><span class="dim">user id on every load · DAU/MAU exact</span>${ui.mode!=='local'?'<span>runs/</span><span class="dim">not read (Localhost mode only)</span>':''}</div>`}
+const xmrLegend=th=>`<h3>Reading the XmR</h3><div class="legend"><span>— center: mean of the stage's first ≤ 20 daily medians</span><span style="color:${th.query}">- - limits: center ± 3.145 × median MR (≈ 2.66 × mean MR)</span><span class="dim">stages and limits come from the environment's full history; range only crops the view</span><span style="color:${th.task}">│ shift: 8 days in a row on one side → new stage at its version</span><span style="color:${th.rb}">┆ ⟲ manual re-baseline (note required)</span><span style="color:${th.warn}">▭ pending: most days out, no run of 8 yet</span><span style="color:${th.rel}">┆ version first seen in this environment</span><span><b style="color:${th.task}">●</b> outside limits · ○ hollow = fewer than 5 sampled loads that day</span><span style="color:${th.p90}">— daily p90 (variants B–E)</span><span class="dim">▒ lighter columns = weekends</span><span class="dim">Load grain: every sampled load; day-grain lines for context; no flags</span></div>`;
+function shell(){const th=TH,rid=ui.rep,REP=REPS[rid],all=ui.view==='all',c=ctx();
+ const tree=all?`<h3>Reports · ${EL(ui.env)}</h3>`+RIDS.map(x=>{const ot=envView(x,ui.env)==='ot',D=ot&&xmrD(x,ui.env,ui.k),L=D&&D.stages.at(-1),sg=L?L.pts.filter(p=>p.sig&&p.a>TODAY-ui.range).length:0;
+   return`<div class="it" data-rep="${x}" title="${REPS[x].name}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${REPS[x].name}</span><span style="white-space:nowrap">${sg?`<span class="fail">●${sg}</span> `:''}${ot?(L?f(L.center):'—'):'<span class="dim">versions</span>'}</span></div>`}).join('')
+  :`<h3>Environments</h3>`+envsOn().map(e=>`<div class="it ${ui.env===e.id?'on':''}" data-env="${e.id}" title="${perfDays(rid,e.id)} days with sampled loads"><span><i class="sw" style="background:${ENVC[e.id]}"></i>${e.label}</span><span class="dim">${envView(rid,e.id)==='ot'?'over time':'versions'} · ${perfDays(rid,e.id)} d</span></div>`).join('')+(ui.mode!=='local'?'<div class="it sub dim">local runs/ · Localhost mode only</div>':'')+
+   `<h3>Versions</h3>`+groupsFor(rid).slice().reverse().map(g=>{const ls=g.lanes.filter(laneOn),open=ui.lane&&(ui.lane===g.key||ui.lane.startsWith(g.key+'|'));
+    return`<div class="it ${ui.lane===g.key?'on':''}" data-lane="${g.key}" title="click: inspect · shift+click a lane: compare"><span>${g.ver}${g.kind==='pr'?' <span class="tg pr">PR</span>':g.kind==='local'?' <span class="tg loc">local</span>':''}</span><span>${ls.map(l=>`<span style="color:${ENVC[l.env]}" title="${EL(l.env)}">●</span>`).join('')}</span></div>`+
+     (open?ls.map(l=>`<div class="it sub ${ui.lane===l.key?'on':''}" data-lane="${l.key}"><span>${EL(l.env)}</span><span>${f(laneMed(l,ui.k))}</span></div>`).join(''):'')}).join('')+
+   `<h3>Re-baselines</h3>`+(RB.map((r,i)=>r.rid===rid?`<div class="it" title="${r.note}"><span style="color:${th.rb}">⟲ ${dlab(r.day)} · ${EL(r.env)}</span><span data-rbdel="${i}" class="dim" title="remove">×</span></div><div class="it sub dim">${r.note}</div>`:'').join('')||'<div class="it dim">none</div>');
+ const tabs=[['all','All reports'],['trend','Trend'],['compare','Compare'],['run','Run']].map(([v,n])=>`<div class="tab ${ui.view===v?'on':''}" data-tab="${v}">${n}</div>`).join('');
+ let body='',insp='';
+ if(all){body=ctrlBar(true)+allCards(c);insp=`<h3>Cards</h3><p class="note">One card per report · same calendar axis · each card follows its environment's view (Over time ≥ 20 days of data, else Versions) · DAU is exact usage; perf points are a 10% sample.</p>`+srcInsp()+xmrLegend(th)}
+ else if(ui.view==='trend'){const d0=TODAY-ui.range+1;
+  if(envView(rid,ui.env)==='ot'){const D=xmrD(rid,ui.env,ui.k);body=ctrlBar()+trendOT(c)+`<h3>Stages overlapping the view · ${EL(ui.env)} · full history ${D.stages.length} stage${D.stages.length>1?'s':''}</h3>${stageTable(D,d0,th)}<h3>Versions in view · ${EL(ui.env)}</h3>${relTable(D,d0,th)}`}
+  else body=ctrlBar()+trendVer(c);
+  const gl=ui.lane&&G(ui.lane);insp=(ui.pt?ptInsp(th):'')+(gl?laneInsp(gl,th):'')+(!ui.pt&&!gl?'<h3>Selection</h3><div class="dim">click a day, a load or a version lane</div>':'')+srcInsp()+xmrLegend(th)}
+ else if(ui.view==='compare'){const L=lanesFor(rid);if(!L.some(l=>l.key===ui.cmp[0])||!L.some(l=>l.key===ui.cmp[1]))ui.cmp=defCmp(rid);
+  const B=G(ui.cmp[0]),C=G(ui.cmp[1]),mb=merged(B),mc=merged(C),cs=ui.csel&&BYID[ui.csel.id]?ui.csel:{id:mc.id,i:rep(mc)},sr=BYID[cs.id],sm=sr.samples[cs.i];
+  const vals=[...B.runs,...C.runs].flatMap(r=>st(r,'rr').v).concat(spans(sm).map(s=>s.b).filter(v=>v!=null)),max=Math.ceil(Math.max(...vals)*1.06/100)*100,opt=i=>`<select class="csel" data-cmp="${i}">${L.map(l=>`<option value="${l.key}" ${ui.cmp[i]===l.key?'selected':''}>${l.ver} · ${EL(l.env)}</option>`).join('')}</select>`;
+  body=`<div class="bar"><span><span class="lb">base</span>${opt(0)}</span><span><span class="lb">candidate</span>${opt(1)}</span><span class="dim">any two lanes · version × environment</span></div>`+
+   vlanes({lanes:[B,C],labs:[`${B.ver} · ${EL(B.env)} · base`,`${C.ver} · ${EL(C.env)} · cand`],k:'rr',W:1000,LW:220,RP:84,zero:true,max,step:100,selLoad:cs,RH:40,title:'REPORT READY · EVERY LOAD · click a load to open it below',noAxis:true,delta:true})+
+   `<div class="note">▼ ${sr.short} · load ${cs.i+1}${sr.id===mc.id?' (candidate median load)':''} · dashed = ${mb.short} median load · same time axis · <button class="chip" data-lodall="1">${VIS.every(v=>ui.exp[v])?'Collapse all':'Expand all'}</button></div>`+
+   gantt2({run:sr,idx:cs.i,ghost:{run:mb,idx:rep(mb)},W:1000,LW:220,RP:84,max,span:ui.span,exp:ui.exp,mt:ui.mt})+`<h3>Metrics · median of finished loads (pooled per lane)</h3>${cmpTable([mb,mc],th,{strips:true})}`;
+  insp=(ui.span!=null?spanDetail(sm,ui.span,th):'')+`<h3>Conditions · ≠ recorded difference</h3>${condTable([mb,mc],th)}<h3>Legend</h3><div class="legend">${swatches(th)}</div>`}
+ else{const r=ui.run&&BYID[ui.run.id]||PRIMED_R,i=ui.run&&BYID[ui.run.id]?ui.run.i:rep(r),sm=r.samples[i],ex=VIS.every(v=>ui.exp[v]),ns=r.samples.length;
+  body=`<h3>${REPS[r.report].name} › ${r.name} › load ${i+1}</h3><div class="tiles">${MET.map(([k,n])=>`<div class="tile">${n}<b>${f(sm.m[k])}</b>${ns>1?(ns>50?'lane median ':'run median ')+f(st(r,k).p50):'single load'}</div>`).join('')}</div>
+   <div class="bar"><button class="chip ${ex?'on':''}" data-lodall="1">${ex?'▾ Collapse all':'▸ Expand all'}</button><button class="chip ${ui.mt?'on':''}" data-mt="1">${ui.mt?'▾':'▸'} Main thread busy</button><span class="dim">level of detail · ▸ on a visual splits “waiting for data” into network / formula engine / storage engine <span class="tg fut">future · needs engine logs · mock</span></span></div>`+
+   gantt2({run:r,idx:i,rail:ns>1&&ns<=50,W:1000,LW:170,RH:24,span:ui.span,exp:ui.exp,mt:ui.mt})+`<h3>Spans · click a row or bar</h3>${spanTable(sm,th)}`;
+  insp=(ui.span!=null?spanDetail(sm,ui.span,th):'<h3>Selection</h3><div class="dim">click a bar or an engine segment</div>')+`<h3>Metrics · ${r.short}</h3>${runTable(r,th)}<h3>Conditions</h3>${condTable([r],th)}<h3>Legend</h3><div class="legend">${swatches(th)}</div>`}
+ const opts=`<option value="all" ${all?'selected':''}>All reports</option>`+RIDS.map(x=>`<option value="${x}" ${!all&&x===rid?'selected':''}>${REPS[x].name}</option>`).join('');
+ return`<div class="vA"><div class="top"><span class="brand">RAYFIN PULSE</span><select class="rsel" data-var="rep">${opts}</select><div class="tabs">${tabs}</div>
+  <div class="mode"><span class="dim">source</span><span class="seg"><button class="${ui.mode==='db'?'on':''}" data-mode="db" title="published report: Eventhouse (every workspace label)">Database</button><button class="${ui.mode==='local'?'on loc':''}" data-mode="local" title="Eventhouse + local CLI runs/ folder">Localhost</button></span><span class="tg mock">${ui.mode==='local'?'Eventhouse + runs/':'Eventhouse'} · mock</span></div></div>
+  <aside>${tree}</aside><main>${body}</main><aside class="insp">${insp}</aside></div>`}
+function render(){const i=VARS.findIndex(v=>v[0]===ui.v);document.getElementById('app').innerHTML=shell();
+ document.getElementById('vname').textContent=`${VARS[i][0]} · ${VARS[i][1]}`;
+ document.getElementById('vnote').textContent=ui.view==='trend'&&envView(ui.rep,ui.env)==='ot'&&ui.grain==='day'?VARS[i][2]:'variants differ only in the within-day panel · open Trend · Over time · Day';
+ document.getElementById('states').innerHTML=Object.entries(STATES).map(([k,s])=>`<button data-state="${k}" class="${ui.s===k?'on':''}">${s.label}</button>`).join('');
+ history.replaceState(null,'',`?v=${ui.v}&s=${ui.s}`)}
+function cycle(d){const i=VARS.findIndex(v=>v[0]===ui.v);ui.v=VARS[(i+d+VARS.length)%VARS.length][0];render()}
+function toCompare(a,b){ui.cmp=[a,b];ui.csel=null;ui.span=null;ui.view='compare'}
+const isLane=k=>k&&k.split('|').length===3;
+document.addEventListener('click',e=>{const t=e.target.closest('[data-sel],[data-run],[data-rep],[data-span],[data-act],[data-state],[data-tab],[data-k],[data-env],[data-ev],[data-range],[data-grain],[data-mode],[data-lane],[data-pt],[data-lod],[data-lodall],[data-mt],[data-rbadd],[data-rbdel],[data-openload]');if(!t)return;const d=t.dataset;
+ if(d.sel){const[id,i]=d.sel.split(',');if(ui.view==='compare')ui.csel={id,i:+i};else{ui.run={id,i:+i};ui.view='run'}ui.span=null}
+ else if(d.run){const r=BYID[d.run];ui.run={id:r.id,i:rep(r)};ui.span=null;ui.view='run'}
+ else if(d.rbdel!=null){RB.splice(+d.rbdel,1);clearX()}
+ else if(d.rep){ui.rep=d.rep;ui.view='trend';ui.pt=ui.lane=null}
+ else if(d.span!=null)ui.span=d.span.includes('.')?d.span:+d.span;
+ else if(d.act==='prev')return cycle(-1);else if(d.act==='next')return cycle(1);
+ else if(d.state){ui.s=d.state;reset()}
+ else if(d.tab){ui.view=d.tab;ui.span=null}
+ else if(d.k){ui.k=d.k;ui.pt=null}else if(d.env){ui.env=d.env;ui.pt=null}else if(d.ev){ui.ev[`${ui.rep}|${ui.env}`]=d.ev;ui.pt=null}
+ else if(d.range){ui.range=+d.range;ui.pt=null}else if(d.grain){ui.grain=d.grain;ui.pt=null}
+ else if(d.mode){ui.mode=d.mode;if(ui.mode==='db'&&ui.env==='local')ui.env='prod';const ok=k=>{const x=k&&G(k);return!k||!!x&&(x.lanes?x.lanes.some(laneOn):laneOn(x))};if(!ok(ui.lane))ui.lane=null;if(ui.pt&&ui.pt.env==='local'&&ui.mode==='db')ui.pt=null}
+ else if(d.lane){const key=d.lane;if(e.shiftKey&&isLane(ui.lane)&&isLane(key)&&ui.lane!==key&&ui.lane.split('|')[0]===key.split('|')[0])toCompare(ui.lane,key);else{ui.lane=key;ui.pt=null}}
+ else if(d.pt){const[r,en,id]=d.pt.split('|');ui.rep=r;ui.env=en;ui.pt={rid:r,env:en,id};ui.rbErr=false;if(ui.view==='all'){ui.view='trend';ui.grain='day'}}
+ else if(d.lod)ui.exp[d.lod]=!ui.exp[d.lod];else if(d.lodall){const a=VIS.every(v=>ui.exp[v]);VIS.forEach(v=>ui.exp[v]=!a)}else if(d.mt)ui.mt=!ui.mt;
+ else if(d.rbadd){const note=(document.getElementById('rbnote')?.value||'').trim(),P=ui.pt;if(!P)return;const day=P.id[0]==='L'?pLoad(P.rid,P.env,P.id)?.d:dayPts(P.rid,P.env,ui.k)[+P.id.slice(1)]?.a;if(day==null)return;
+  if(!note){ui.rbErr=true}else{RB.push({rid:P.rid,env:P.env,day,note,by:'you (mock)'});clearX();ui.rbErr=false}}
+ else if(d.openload){const P=ui.pt,o=P&&P.id[0]==='L'&&pLoad(P.rid,P.env,P.id);if(o){if(o.L.run){const r=o.L.run;ui.run={id:r.id,i:Math.max(0,r.samples.findIndex(s=>s.m===o.L.m))}}else{const r=prodLoadRun(P.rid,P.env,o.d,o.L);ui.run={id:r.id,i:0}}ui.span=null;ui.view='run'}}
+ render()});
+document.addEventListener('change',e=>{const t=e.target;if(t.dataset.cmp!=null){ui.cmp[+t.dataset.cmp]=t.value;ui.csel=null;ui.span=null;return render()}if(t.dataset.var!=='rep')return;
+ if(t.value==='all')ui.view='all';else{ui.rep=t.value;ui.pt=ui.lane=null;ui.span=null;if(ui.view==='all')ui.view='trend';if(ui.view==='compare')ui.cmp=defCmp(t.value);
+  if(ui.view==='run'){const r=LAB[t.value].filter(x=>x.env==='ci').at(-1);ui.run={id:r.id,i:rep(r)}}}render()});
+document.addEventListener('keydown',e=>{if(e.target.closest('input,textarea,select,[contenteditable]'))return;if(e.key==='ArrowLeft')cycle(-1);if(e.key==='ArrowRight')cycle(1)});
+const pk=document.getElementById('picker');let drag=null;
+document.getElementById('grip').addEventListener('pointerdown',e=>{const r=pk.getBoundingClientRect();drag={dx:e.clientX-r.left,dy:e.clientY-r.top};e.target.setPointerCapture(e.pointerId)});
+addEventListener('pointermove',e=>{if(!drag)return;Object.assign(pk.style,{left:e.clientX-drag.dx+'px',top:e.clientY-drag.dy+'px',right:'auto',bottom:'auto'})});
+addEventListener('pointerup',()=>drag=null);
+const qs=new URLSearchParams(location.search);ui.v=VARS.some(v=>v[0]===qs.get('v'))?qs.get('v'):'A';ui.s=STATES[qs.get('s')]?qs.get('s'):'all';reset();render();
+</script></body></html>
