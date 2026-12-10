@@ -1,5 +1,0 @@
-*.local.json
-*.run.json
-*.suite.json
-*.tgz
-viewer/dist/

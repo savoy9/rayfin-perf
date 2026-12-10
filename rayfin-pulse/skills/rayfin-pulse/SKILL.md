@@ -1,11 +1,9 @@
 ---
 name: rayfin-pulse
-description: Instrument Rayfin apps with native App Insights pulse.* performance telemetry (readiness, structured failure codes, build-time versions, static DAX tags) or pull telemetry into Pulse snapshots.
+description: Instrument Rayfin apps with native App Insights pulse.* performance telemetry (readiness, structured failure codes, build-time versions, static DAX tags).
 ---
 
 # Rayfin Pulse
-
-For pulling or inspecting snapshots without changing app instrumentation, skip to [step 4](#4-pull-and-inspect-a-snapshot).
 
 ## 1. Map the app and choose identifiers
 
@@ -44,18 +42,8 @@ Drive initial load, filter, drill, browser Back, and a navigation while work is 
 
 **Done:** build/test commands and passing sanitized intercepted evidence (no stacks, connection strings, or raw wire dumps) are recorded, and zero telemetry reaches live endpoints.
 
-## 4. Pull and inspect a snapshot
-
-Read [Pulling and inspecting snapshots](SCHEMA.md#pulling-and-inspecting-snapshots) and run `pulse pull --help` for flags.
-- **Offline:** pass `--input <file>` with explicit `--app`, `--workspace`, and `--environment` flags.
-- **Online:** verify `rayfin/.deployments.json` has an explicit `active` deployment, bound the query time window and row limit, and write to a new output file.
-
-Run `pulse open <snapshot.pulse.json>` and inspect the pull metadata (source, window, truncation flag), view/environment/`measurement` groupings, query and visual drill-downs, and comparisons across versions or views.
-
-**Done:** the validated snapshot opens cleanly; empty successful results, failed queries, unjoined child events, and row-limit truncation stay distinct, and different `measurement` definitions appear as separate series.
-
 ## Hard guardrails
 
 - **Static DAX tags only:** Pass static, lowercase query names to `tagDaxQuery`. Never put dynamic UUIDs or user/business data in production DAX comments.
-- **Allowlisted `pulse.*` fields only:** Emit only fields validated by `pulse-tracker.ts`—never user IDs, URLs, tokens, DAX text, stack traces, or business data (`pulse pull` supplies `app` and `workspace` context).
+- **Allowlisted `pulse.*` fields only:** Emit only fields validated by `pulse-tracker.ts`—never user IDs, URLs, tokens, DAX text, stack traces, or business data.
 - **Preserve live telemetry and history:** Keep existing telemetry enabled and deployment history intact. Never disable telemetry and deploy over live history; obtain separate explicit approval before changing live telemetry or deployments.
