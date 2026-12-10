@@ -18,14 +18,11 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Require the approved private checkout
-        env:
-          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+      - name: Require the approved branch checkout
         run: |
           if ($env:GITHUB_REPOSITORY -cne 'savoy9/rayfin-perf' -or
-              $env:PRIVATE_REPOSITORY -cne 'true' -or
-              $env:GITHUB_REF -cne 'refs/heads/main') {
-            throw 'The package workflow requires the approved private default branch.'
+              $env:GITHUB_REF -cne 'refs/heads/rayfin-benchmark-alpha') {
+            throw 'The package workflow requires the approved rayfin-benchmark-alpha branch.'
           }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
